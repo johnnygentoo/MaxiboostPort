@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_guest_memory.h"
 
+#ifdef _WIN32
+namespace BbGuestMemory {
+bool Usable(const Vulkan::Instance&) { return false; }
+bool PcModelGpu(const Vulkan::Instance&) { return false; }
+bool HostImported() { return false; }
+bool LayerMemory() { return false; }
+vk::ExternalMemoryHandleTypeFlagBits HandleType() { return vk::ExternalMemoryHandleTypeFlagBits{}; }
+void Install(const Vulkan::Instance&) {}
+const Chunk* Find(std::uint64_t) { return nullptr; }
+} // namespace BbGuestMemory
+#else
+
 #include <array>
 #include <chrono>
 #include <string>
@@ -736,3 +748,4 @@ const Chunk* Find(std::uint64_t phys) {
     return phys < c->phys + c->size ? c : nullptr;
 }
 } // namespace BbGuestMemory
+#endif

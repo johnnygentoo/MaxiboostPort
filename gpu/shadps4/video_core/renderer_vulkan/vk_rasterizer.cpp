@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <set>
-#include <dlfcn.h>
+#include "bbport_platform.h"
 #include <map>
 #include <unordered_set>
 #include <xxhash.h>
@@ -1044,9 +1044,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-    for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
-         block = dirty.blocks._Find_next(block)) {
-        blocks[num_blocks++] = static_cast<u16>(block);
+    for (size_t block = 0; block < dirty.blocks.size(); ++block) {
+        if (dirty.blocks.test(block)) {
+            blocks[num_blocks++] = static_cast<u16>(block);
+        }
     }
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
@@ -1382,8 +1383,13 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             std::memcpy(flat.data(), snapshot.user_data,
                         std::min(snapshot.user_data_size, snapshot.flat_size) * sizeof(u32));
             // Pointers in the tables may be stale by now: a fault only skips the check.
+#ifdef _WIN32
+            jmp_buf recover;
+            if (setjmp(recover)) {
+#else
             sigjmp_buf recover;
             if (sigsetjmp(recover, 0)) {
+#endif
                 runtime_fault_recover = nullptr;
                 continue;
             }

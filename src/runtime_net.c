@@ -5,7 +5,9 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbnet/bbnet.h"
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +53,17 @@ static BbNetResolveFn module_resolve(void) {
     if (forced && forced[0]) {
         snprintf(path,sizeof(path),"%s",forced);
     } else {
+#ifdef _WIN32
+        char exe[PATH_MAX-32];
+        DWORD n=GetModuleFileNameA(NULL,exe,(DWORD)(sizeof(exe)-1));
+        if (n==0 || n>=sizeof(exe)-1) return NULL;
+        exe[n]=0;
+        char *slash=strrchr(exe,'\\');
+        char *fslash=strrchr(exe,'/');
+        if (fslash && (!slash || fslash>slash)) slash=fslash;
+        if (slash) *slash=0;
+        snprintf(path,sizeof(path),"%s\\libbbnet.dll",exe);
+#else
         char exe[PATH_MAX-32];
         const ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
         if (n<=0) return NULL;
@@ -58,7 +71,17 @@ static BbNetResolveFn module_resolve(void) {
         char *slash=strrchr(exe,'/');
         if (slash) *slash=0;
         snprintf(path,sizeof(path),"%s/gpu/libbbnet.so",exe);
+#endif
     }
+#ifdef _WIN32
+    HMODULE module=LoadLibraryA(path);
+    if (!module) {
+        printf("Online: the online module is not available (%s, err %lu): offline play\n",path,(unsigned long)GetLastError());
+        return NULL;
+    }
+    const BbNetInitFn init=(BbNetInitFn)(uintptr_t)GetProcAddress(module,"bbnet_init");
+    const BbNetResolveFn found=(BbNetResolveFn)(uintptr_t)GetProcAddress(module,"bbnet_resolve");
+#else
     /* RTLD_LOCAL: its C++ (network and NP libraries) stays out of the process's symbol scope. */
     void *module=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if (!module) {
@@ -67,6 +90,7 @@ static BbNetResolveFn module_resolve(void) {
     }
     const BbNetInitFn init=(BbNetInitFn)dlsym(module,"bbnet_init");
     const BbNetResolveFn found=(BbNetResolveFn)dlsym(module,"bbnet_resolve");
+#endif
     const BbNetHost host={
         .abi=BBNET_ABI_VERSION, .app0=game_folder, .serial=game_serial, .title=game_title,
         .app_ver=game_version, .thread_spawn=runtime_thread_spawn,

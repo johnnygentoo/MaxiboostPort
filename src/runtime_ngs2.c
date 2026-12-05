@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <pthread.h>
 #include "third_party/LibAtrac9/C/src/libatrac9.h"
 
@@ -937,7 +936,3 @@ uintptr_t runtime_ngs2_resolve(const char *name) { return RUNTIME_LOOKUP(exports
 void runtime_ngs2_report(void) {
     printf("Runtime: Ngs2 renders=%zu, voices played=%zu, waveforms parsed=%zu\n",renders,voices_played,waveforms_parsed);
 }
-#else
-uintptr_t runtime_ngs2_resolve(const char *name) { (void)name; return 0; }
-void runtime_ngs2_report(void) {}
-#endif

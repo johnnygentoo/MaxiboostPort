@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 
 #define FIBER_ERROR_NULL ((int32_t)0x80590001)
 #define FIBER_ERROR_ALIGNMENT ((int32_t)0x80590002)
@@ -77,6 +79,63 @@ static __attribute__((noinline)) ThreadFibers *here(void) {
  * the stack pointer in *save, then pops the same from the stack at next and returns there. */
 void fiber_swap(void **save, void *next);
 void fiber_start(void);
+#ifdef _WIN32
+__asm__(
+    ".text\n"
+    ".globl fiber_swap\n"
+    "fiber_swap:\n"
+    "    pushq %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %rdi\n"
+    "    pushq %rsi\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    subq $168,%rsp\n"
+    "    stmxcsr (%rsp)\n"
+    "    fnstcw 4(%rsp)\n"
+    "    movups %xmm6, 8(%rsp)\n"
+    "    movups %xmm7, 24(%rsp)\n"
+    "    movups %xmm8, 40(%rsp)\n"
+    "    movups %xmm9, 56(%rsp)\n"
+    "    movups %xmm10, 72(%rsp)\n"
+    "    movups %xmm11, 88(%rsp)\n"
+    "    movups %xmm12, 104(%rsp)\n"
+    "    movups %xmm13, 120(%rsp)\n"
+    "    movups %xmm14, 136(%rsp)\n"
+    "    movups %xmm15, 152(%rsp)\n"
+    "    movq %rsp,(%rcx)\n"
+    "    movq %rdx,%rsp\n"
+    "    movups 152(%rsp), %xmm15\n"
+    "    movups 136(%rsp), %xmm14\n"
+    "    movups 120(%rsp), %xmm13\n"
+    "    movups 104(%rsp), %xmm12\n"
+    "    movups 88(%rsp), %xmm11\n"
+    "    movups 72(%rsp), %xmm10\n"
+    "    movups 56(%rsp), %xmm9\n"
+    "    movups 40(%rsp), %xmm8\n"
+    "    movups 24(%rsp), %xmm7\n"
+    "    movups 8(%rsp), %xmm6\n"
+    "    ldmxcsr (%rsp)\n"
+    "    fldcw 4(%rsp)\n"
+    "    addq $168,%rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rsi\n"
+    "    popq %rdi\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    ".globl fiber_start\n"
+    "fiber_start:\n"
+    "    andq $-16,%rsp\n"
+    "    subq $32,%rsp\n"
+    "    call fiber_main\n"
+    "    ud2\n");
+#else
 __asm__(
     ".text\n"
     ".globl fiber_swap\n"
@@ -112,6 +171,7 @@ __asm__(
     "    call fiber_main\n"
     "    ud2\n"
     ".size fiber_start,.-fiber_start\n");
+#endif
 
 __attribute__((used, noreturn)) void fiber_main(void) {
     ThreadFibers *t=here();
@@ -136,7 +196,12 @@ static void *first_frame(Fiber *fiber) {
     uint64_t *sp=(uint64_t *)((uintptr_t)top&~(uintptr_t)15);
     *--sp=0;                          /* alignment */
     *--sp=(uint64_t)(uintptr_t)fiber_start;
+#ifdef _WIN32
+    for (int i=0;i<8;++i) *--sp=0;    /* rbp rbx rdi rsi r12 r13 r14 r15 */
+    for (int i=0;i<20;++i) *--sp=0;   /* xmm6..xmm15 (160 bytes) */
+#else
     for (int i=0;i<6;++i) *--sp=0;    /* rbp rbx r12 r13 r14 r15 */
+#endif
     uint32_t mxcsr; uint16_t fpucw;
     __asm__ volatile("stmxcsr %0; fnstcw %1" : "=m"(mxcsr), "=m"(fpucw));
     if (fiber->flags&FLAG_SET_FPU) { mxcsr=0x9fc0; fpucw=0x037f; }
@@ -186,7 +251,11 @@ static ABI int32_t fiber_finalize(Fiber *fiber) {
     if (!valid(fiber)) return FIBER_ERROR_INVALID;
     uint32_t idle=STATE_IDLE;
     if (!atomic_compare_exchange_strong(&fiber->state,&idle,STATE_TERMINATED)) return FIBER_ERROR_STATE;
+#ifdef _WIN32
+    if (fiber->own_stack) { VirtualFree(fiber->own_stack,0,MEM_RELEASE); fiber->own_stack=NULL; }
+#else
     if (fiber->own_stack) { munmap(fiber->own_stack,OWN_STACK); fiber->own_stack=NULL; }
+#endif
     return 0;
 }
 

@@ -5,8 +5,21 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
-#ifndef _WIN32
 #include <setjmp.h>
+#ifdef _WIN32
+#include "win32_compat.h"
+extern __thread jmp_buf *runtime_fault_recover;
+void runtime_restart(void);
+#else
+#include <sys/stat.h>
+static inline int bb_mkdir(const char *path, int mode) { return mkdir(path, (mode_t)mode); }
+static inline char *bb_strcasestr(const char *hay, const char *needle) { return strcasestr(hay, needle); }
+static inline long bb_localtime_gmtoff(time_t t, struct tm *out) {
+    struct tm local;
+    localtime_r(&t, &local);
+    if (out) *out = local;
+    return local.tm_gmtoff;
+}
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
 /* Restarts the game (in-game settings menu, render resolution change). */

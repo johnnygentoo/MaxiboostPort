@@ -87,10 +87,8 @@ static uint64_t read64(FILE *f) {
 }
 static size_t round_page(size_t size) { return (size + page_size - 1) & ~(page_size - 1); }
 static void *allocate(size_t size) {
-#ifndef _WIN32
     void *low=runtime_low_map(size,PROT_READ|PROT_WRITE);
     if (low) return low;
-#endif
 #ifdef _WIN32
     void *p = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!p) fail("VirtualAlloc failed");
@@ -129,16 +127,73 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
-#ifndef _WIN32
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
 void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
+#ifdef _WIN32
+__asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
+        " push %rbp\n mov %rsp,%rbp\n"
+        " push %rbx\n push %rdi\n push %rsi\n"
+        " push %r12\n push %r13\n push %r14\n push %r15\n"
+        " and $-16,%r9\n mov %r9,%rsp\n"
+        " mov %rcx,%rax\n mov %rdx,%rdi\n mov %r8,%rsi\n call *%rax\n"
+        " lea -56(%rbp),%rsp\n"
+        " pop %r15\n pop %r14\n pop %r13\n pop %r12\n"
+        " pop %rsi\n pop %rdi\n pop %rbx\n pop %rbp\n ret\n");
+#else
 __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
         " push %rbp\n mov %rsp,%rbp\n and $-16,%rcx\n mov %rcx,%rsp\n"
         " mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n call *%rax\n"
         " mov %rbp,%rsp\n pop %rbp\n ret\n");
 #endif
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
-#ifndef _WIN32
+#ifdef _WIN32
+void bb_fault_wait(const char *what) {
+    const char *wait = getenv("BB_FAULT_WAIT");
+    if (!wait || strcmp(wait, "1")) return;
+    fprintf(stderr, "bbport: %s; BB_FAULT_WAIT=1: waiting for debugger (pid %lu)\n",
+            what ? what : "fault", (unsigned long)GetCurrentProcessId());
+    fflush(stderr);
+    for (;;) Sleep(1000);
+}
+static void cpu_watch_install(void) {}
+int runtime_memory_restore_access(void *context, uintptr_t address, int repeated);
+
+static LONG CALLBACK win_veh(EXCEPTION_POINTERS *ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t addr = (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+                         ? (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1]
+                         : 0;
+    if (runtime_fault_recover) {
+        jmp_buf *recover = runtime_fault_recover;
+        runtime_fault_recover = NULL;
+        longjmp(*recover, 1);
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        static _Thread_local uintptr_t last_rip, last_addr;
+        static _Thread_local unsigned repeats;
+        uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
+        if (rip == last_rip && addr == last_addr) ++repeats;
+        else { last_rip = rip; last_addr = addr; repeats = 0; }
+        if (repeats < 4 && gpu_enabled && bbgpu_handle_fault(ep, (void *)addr))
+            return EXCEPTION_CONTINUE_EXECUTION;
+        if (runtime_memory_restore_access(ep, addr, repeats >= 4)) {
+            repeats = 0;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
+    fprintf(stderr, "STOP: Windows exception %#lx at rip=%#llx (guest+%#llx) addr=%#llx\n",
+            (unsigned long)code, (unsigned long long)rip,
+            image ? (unsigned long long)(rip - (uintptr_t)image) : 0ull,
+            (unsigned long long)addr);
+    if (gpu_enabled) bbgpu_dump_guest_writes(ep);
+    fflush(stderr);
+    bb_fault_wait("guest exception");
+    _exit(22);
+}
+#else
 /* BB_FAULT_WAIT=1: a fatal fault or a GPU-library assertion leaves the process alive, stopped
  * in its handler, so a debugger can attach to the faulting thread with its registers and stack
  * still there: bash tools/debug_attach.sh <pid>. Any process of this user may attach
@@ -293,7 +348,6 @@ static void fault(int sig, siginfo_t *info, void *context) {
     bb_fault_wait(line);
     _exit(128 + sig);
 }
-#endif
 /* Watchdog: dump RIP and the rbp frame chain of every thread (guest offsets
  * when inside the image). Reads use process_vm_readv so bad frames cannot fault. */
 static uintptr_t exe_base;
@@ -368,6 +422,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     usleep(100000);
     _exit(128 + sig);
 }
+#endif
 /* param.sfo lookup: string or integer value of key, 0 when absent. */
 static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number) {
     FILE *f=fopen(path,"rb");
@@ -449,6 +504,8 @@ void runtime_restart(void) {
     execlp("bash", "bash", "run.sh", (char *)NULL);
     perror("runtime_restart: exec");
     _exit(1);
+#else
+    _exit(75);
 #endif
 }
 
@@ -507,6 +564,7 @@ int main(int argc, char **argv) {
     bbgpu_register_kernel();
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+    AddVectoredExceptionHandler(1, win_veh);
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -689,6 +747,9 @@ int main(int argc, char **argv) {
       } }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (!cpu_only) bbgpu_patch_image(image, size);
+#ifdef _WIN32
+    bb_win_patch_guest_tls(image, size);
+#endif
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
@@ -729,10 +790,6 @@ int main(int argc, char **argv) {
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};
-#ifdef _WIN32
-    typedef void (ABI *Entry)(void *, void (ABI *)(void));
-    ((Entry)(image + entry))(&params, guest_exit);
-#else
     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
@@ -741,6 +798,5 @@ int main(int argc, char **argv) {
      * the process's start-up data, and MAXIBOOST ON's main thread reads ~0x340 bytes above where
      * it was entered (guest+0x192b10, once signed in to PSN). */
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-0x10000);
-#endif
     fail("entry unexpectedly returned");
 }

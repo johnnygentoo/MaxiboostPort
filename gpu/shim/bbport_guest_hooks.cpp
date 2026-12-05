@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_guest_hooks.h"
+
+#ifdef _WIN32
+namespace BbGuestHooks {
+void Install(RangeCallback) {}
+} // namespace BbGuestHooks
+#else
 #include "bbport_heap_sites.h"
 #include "bbport_toggles.h"
 
@@ -418,3 +424,4 @@ void Install(RangeCallback on_gpu_range_allocated) {
     }
 }
 } // namespace BbGuestHooks
+#endif
