@@ -92,7 +92,7 @@ __asm__(
     "    pushq %r13\n"
     "    pushq %r14\n"
     "    pushq %r15\n"
-    "    subq $168,%rsp\n"
+    "    subq $184,%rsp\n"
     "    stmxcsr (%rsp)\n"
     "    fnstcw 4(%rsp)\n"
     "    movups %xmm6, 8(%rsp)\n"
@@ -105,8 +105,16 @@ __asm__(
     "    movups %xmm13, 120(%rsp)\n"
     "    movups %xmm14, 136(%rsp)\n"
     "    movups %xmm15, 152(%rsp)\n"
+    "    movq %gs:0x08, %rax\n"
+    "    movq %rax, 168(%rsp)\n"
+    "    movq %gs:0x10, %rax\n"
+    "    movq %rax, 176(%rsp)\n"
     "    movq %rsp,(%rcx)\n"
     "    movq %rdx,%rsp\n"
+    "    movq 168(%rsp), %rax\n"
+    "    movq %rax, %gs:0x08\n"
+    "    movq 176(%rsp), %rax\n"
+    "    movq %rax, %gs:0x10\n"
     "    movups 152(%rsp), %xmm15\n"
     "    movups 136(%rsp), %xmm14\n"
     "    movups 120(%rsp), %xmm13\n"
@@ -119,7 +127,7 @@ __asm__(
     "    movups 8(%rsp), %xmm6\n"
     "    ldmxcsr (%rsp)\n"
     "    fldcw 4(%rsp)\n"
-    "    addq $168,%rsp\n"
+    "    addq $184,%rsp\n"
     "    popq %r15\n"
     "    popq %r14\n"
     "    popq %r13\n"
@@ -184,20 +192,23 @@ __attribute__((used, noreturn)) void fiber_main(void) {
 
 /* The stack a fiber starts on: fiber_swap's frame (MXCSR/FPU word, six registers, fiber_start). */
 static void *first_frame(Fiber *fiber) {
-    unsigned char *top;
-    if (fiber->context) top=fiber->context+fiber->context_size;
+    unsigned char *bottom, *top;
+    if (fiber->context) { bottom=fiber->context; top=fiber->context+fiber->context_size; }
     else {
         if (!fiber->own_stack) {
             fiber->own_stack=runtime_low_map(OWN_STACK,PROT_READ|PROT_WRITE);
             if (!fiber->own_stack) { fputs("STOP: no memory for a fiber stack\n",stderr); exit(23); }
         }
-        top=fiber->own_stack+OWN_STACK;
+        bottom=fiber->own_stack; top=fiber->own_stack+OWN_STACK;
     }
+    (void)bottom;
     uint64_t *sp=(uint64_t *)((uintptr_t)top&~(uintptr_t)15);
     *--sp=0;                          /* alignment */
     *--sp=(uint64_t)(uintptr_t)fiber_start;
 #ifdef _WIN32
     for (int i=0;i<8;++i) *--sp=0;    /* rbp rbx rdi rsi r12 r13 r14 r15 */
+    *--sp=(uint64_t)(uintptr_t)bottom; /* gs:0x10 StackLimit */
+    *--sp=(uint64_t)(uintptr_t)top;    /* gs:0x08 StackBase */
     for (int i=0;i<20;++i) *--sp=0;   /* xmm6..xmm15 (160 bytes) */
 #else
     for (int i=0;i<6;++i) *--sp=0;    /* rbp rbx r12 r13 r14 r15 */

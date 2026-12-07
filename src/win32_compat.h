@@ -137,5 +137,12 @@ uint32_t bb_win_tls_teb_offset(void);
 void bb_win_tls_set(void *tcb);
 void bb_win_patch_guest_tls(unsigned char *base, uint64_t size);
 
+static inline void bb_win_get_stack_limits(uint64_t *base, uint64_t *limit) {
+    __asm__ volatile("movq %%gs:0x08, %0\n\tmovq %%gs:0x10, %1" : "=r"(*base), "=r"(*limit));
+}
+static inline void bb_win_set_stack_limits(uint64_t base, uint64_t limit) {
+    __asm__ volatile("movq %0, %%gs:0x08\n\tmovq %1, %%gs:0x10" :: "r"(base), "r"(limit) : "memory");
+}
+
 #endif
 #endif

@@ -63,6 +63,7 @@ static uint64_t tls_offset(void) { return (tls_memsz+tls_align-1)&~(tls_align-1)
 static DWORD win_tls_slot = TLS_OUT_OF_INDEXES;
 static uint32_t win_tls_teb_off = 0;
 
+__attribute__((constructor(101)))
 static void ensure_win_tls_slot(void) {
     if (win_tls_slot != TLS_OUT_OF_INDEXES) return;
     DWORD slot = TlsAlloc();
@@ -324,9 +325,25 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
-    if (!setjmp(t->exit_jump))
-        t->result=t->attr.stack_address ? runtime_call_on_stack(t->entry,t->argument,t->attr.stack_address+t->attr.stack)
-                                        : t->entry(t->argument);
+#ifdef _WIN32
+    uint64_t orig_base=0, orig_limit=0;
+    bb_win_get_stack_limits(&orig_base, &orig_limit);
+    if (!_setjmp(t->exit_jump, NULL)) {
+#else
+    if (!setjmp(t->exit_jump)) {
+#endif
+        if (t->attr.stack_address) {
+#ifdef _WIN32
+            bb_win_set_stack_limits(t->attr.stack_address+t->attr.stack, t->attr.stack_address);
+#endif
+            t->result=runtime_call_on_stack(t->entry,t->argument,t->attr.stack_address+t->attr.stack);
+        } else {
+            t->result=t->entry(t->argument);
+        }
+    }
+#ifdef _WIN32
+    bb_win_set_stack_limits(orig_base, orig_limit);
+#endif
     if (thread_dtors) thread_dtors();
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);

@@ -797,6 +797,9 @@ int main(int argc, char **argv) {
     /* 64 KiB above the entry's stack pointer stay mapped (zeros): a PS4's main thread starts below
      * the process's start-up data, and MAXIBOOST ON's main thread reads ~0x340 bytes above where
      * it was entered (guest+0x192b10, once signed in to PSN). */
+#ifdef _WIN32
+    bb_win_set_stack_limits((uint64_t)(uintptr_t)(stack+MAIN_STACK), (uint64_t)(uintptr_t)stack);
+#endif
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-0x10000);
     fail("entry unexpectedly returned");
 }

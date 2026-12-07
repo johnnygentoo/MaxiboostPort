@@ -36,7 +36,11 @@ static void host_check(int e) {
 }
 static uint64_t now_ns(void) {
     struct timespec t;
+#ifdef _WIN32
+    if (clock_gettime(CLOCK_REALTIME,&t)) { perror("clock_gettime"); exit(1); }
+#else
     if (clock_gettime(CLOCK_MONOTONIC,&t)) { perror("clock_gettime"); exit(1); }
+#endif
     return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
 }
 static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
@@ -69,7 +73,9 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
         Waiter w={.need=need};
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
+#ifndef _WIN32
         host_check(pthread_condattr_setclock(&attr,CLOCK_MONOTONIC));
+#endif
         host_check(pthread_cond_init(&w.event,&attr));
         host_check(pthread_condattr_destroy(&attr));
         Waiter **tail=&s->first;
