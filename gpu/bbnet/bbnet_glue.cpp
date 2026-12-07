@@ -16,12 +16,17 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -287,7 +292,42 @@ int posix_pthread_join(PthreadT thread, void** ret) {
     return g_host.thread_join(thread, ret);
 }
 
+#ifdef _WIN32
+u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
+    static const auto start = std::chrono::steady_clock::now();
+    return u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - start)
+                   .count());
+}
+s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
+    std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+    return ORBIS_OK;
+}
+s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
+    if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
+    *ver = 0x07500001;
+    return ORBIS_OK;
+}
+int* PS4_SYSV_ABI __Error() {
+    static thread_local int tl_err = 0;
+    return &tl_err;
+}
+#endif
+
 } // namespace Libraries::Kernel
+
+#ifdef _WIN32
+void assert_fail_impl() {
+    std::fprintf(stderr, "libbbnet: assertion failed\n");
+    std::fflush(stderr);
+    std::abort();
+}
+[[noreturn]] void unreachable_impl() {
+    std::fprintf(stderr, "libbbnet: unreachable reached\n");
+    std::fflush(stderr);
+    std::abort();
+}
+#endif
 
 // ---- User and system service, debugger, Bloodborne helpers -------------------------------------
 
@@ -473,7 +513,7 @@ void SymbolsResolver::AddSymbol(const char* nid, const char*, const char*, Symbo
 }
 } // namespace Core::Loader
 
-extern "C" __attribute__((visibility("default"))) uintptr_t bbnet_resolve(const char* scoped_nid) {
+extern "C" BBNET_API uintptr_t bbnet_resolve(const char* scoped_nid) {
     const char* hash = std::strchr(scoped_nid, '#');
     const size_t length = hash ? size_t(hash - scoped_nid) : std::strlen(scoped_nid);
     for (const auto& symbol : g_symbols) {
@@ -484,11 +524,15 @@ extern "C" __attribute__((visibility("default"))) uintptr_t bbnet_resolve(const 
     return 0;
 }
 
-extern "C" __attribute__((visibility("default"))) int bbnet_init(const BbNetHost* host) {
+extern "C" BBNET_API int bbnet_init(const BbNetHost* host) {
     if (!host || host->abi != BBNET_ABI_VERSION || !host->thread_spawn || !host->thread_join) {
         std::printf("Online: the runtime and the online module are from different versions\n");
         return -1;
     }
+#ifdef _WIN32
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
     g_host = *host;
     Configure(host->app0, host->serial, host->title, host->app_ver);
     Core::Loader::SymbolsResolver resolver;

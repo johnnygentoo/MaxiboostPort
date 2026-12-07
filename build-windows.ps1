@@ -7,9 +7,13 @@
 #     mingw-w64-clang-x86_64-fmt mingw-w64-clang-x86_64-boost mingw-w64-clang-x86_64-robin-map \
 #     mingw-w64-clang-x86_64-xxhash mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-zydis \
 #     mingw-w64-clang-x86_64-ffmpeg mingw-w64-clang-x86_64-freetype mingw-w64-clang-x86_64-zlib
+# Optional for online / LAN play (libbbnet.dll + gvnet-server.exe):
+#   pacman -S --needed mingw-w64-clang-x86_64-protobuf mingw-w64-clang-x86_64-nlohmann-json \
+#     mingw-w64-clang-x86_64-openssl mingw-w64-clang-x86_64-miniupnpc
 param(
     [switch]$Test,
     [switch]$Lto,
+    [switch]$NoNet,
     [string]$MsysRoot = "C:\msys64\clang64"
 )
 $ErrorActionPreference = "Stop"
@@ -32,15 +36,25 @@ foreach ($p in (Get-ChildItem "gpu\patches\fsr-vulkan\*.patch" -ErrorAction Sile
     }
 }
 
-# 2. Configure & build GPU library (libbbgpu.a)
+# 2. Configure & build GPU library (libbbgpu.a) and optional online module (libbbnet.dll + gvnet-server.exe)
 $ltoFlag = if ($Lto) { "ON" } else { "OFF" }
-Write-Host "Configuring GPU library (LTO=$ltoFlag)..."
-cmake -S gpu -B out/gpu-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DBB_LTO=$ltoFlag" -DBB_NET=OFF
+$netFlag = if ($NoNet) { "OFF" } else { "ON" }
+Write-Host "Configuring GPU library (LTO=$ltoFlag, NET=$netFlag)..."
+cmake -S gpu -B out/gpu-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DBB_LTO=$ltoFlag" "-DBB_NET=$netFlag"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
 Write-Host "Building libbbgpu.a..."
 ninja -C out/gpu-win bbgpu
 if ($LASTEXITCODE -ne 0) { throw "Ninja bbgpu build failed" }
+
+if (-not $NoNet -and (Select-String -Path "out/gpu-win/build.ninja" -Pattern "^build bbnet: phony" -Quiet)) {
+    Write-Host "Building libbbnet.dll and gvnet-server.exe..."
+    ninja -C out/gpu-win bbnet gvnet-server
+    if ($LASTEXITCODE -ne 0) { throw "Ninja bbnet/gvnet-server build failed" }
+    Copy-Item -Force "out/gpu-win/libbbnet.dll" "out/libbbnet.dll"
+    Copy-Item -Force "out/gpu-win/gvnet-server.exe" "out/gvnet-server.exe"
+    Write-Host "Built $RepoRoot\out\libbbnet.dll and $RepoRoot\out\gvnet-server.exe"
+}
 
 # 3. Build LibAtrac9 static library
 $atracDir = "out\win\atrac9"

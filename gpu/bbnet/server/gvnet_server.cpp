@@ -15,23 +15,53 @@
 //   gvnet-server [--port 31313] [--bind 127.0.0.1]   (UDP on port + 1)
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using SockFd = SOCKET;
+constexpr SockFd kInvalidSock = INVALID_SOCKET;
+constexpr int kShutRdWr = SD_BOTH;
+constexpr int kSendFlags = 0;
+inline void CloseSock(SockFd s) { ::closesocket(s); }
+inline int PollSocks(WSAPOLLFD* fds, size_t n, int timeout_ms) {
+    return ::WSAPoll(fds, static_cast<ULONG>(n), timeout_ms);
+}
+using PollFd = WSAPOLLFD;
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <optional>
 #include <poll.h>
 #include <signal.h>
-#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <vector>
+using SockFd = int;
+constexpr SockFd kInvalidSock = -1;
+constexpr int kShutRdWr = SHUT_RDWR;
+constexpr int kSendFlags = MSG_NOSIGNAL;
+inline void CloseSock(SockFd s) { ::close(s); }
+inline int PollSocks(pollfd* fds, size_t n, int timeout_ms) {
+    return ::poll(fds, n, timeout_ms);
+}
+using PollFd = pollfd;
+#endif
 
 #include "shadnet.pb.h"
 
@@ -161,7 +191,7 @@ struct Room {
 };
 
 struct Client {
-    int fd = -1;
+    SockFd fd = kInvalidSock;
     std::string in;
     bool authed = false;
     std::string npid, title;
@@ -171,7 +201,7 @@ struct Client {
     std::string peer_ip;
 };
 
-std::map<int, Client> g_clients;                           // by socket
+std::map<SockFd, Client> g_clients;                        // by socket
 std::map<std::pair<std::string, uint64_t>, Room> g_rooms;  // (title, room id)
 std::map<std::string, std::pair<std::string, uint16_t>> g_udp; // npid -> observed UDP endpoint
 std::map<std::pair<std::string, std::string>, std::vector<BinSlot>> g_user_info;
@@ -203,10 +233,10 @@ std::string Blob(const T& msg) {
     PutLE(out, s.size(), 4);
     return out + s;
 }
-void SendRaw(int fd, const std::string& data) {
+void SendRaw(SockFd fd, const std::string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        const auto n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
         if (n <= 0) return; // the reader notices the closed socket
         sent += static_cast<size_t>(n);
     }
@@ -397,7 +427,7 @@ Error CmdLogin(Client& c, const std::string& in, std::string& out) {
         LOG("%s signs in again: the earlier connection is closed", req.npid().c_str());
         if (old->room_id) DoLeave(*old, old->room_id, kCauseLeave);
         old->authed = false;
-        ::shutdown(old->fd, SHUT_RDWR);
+        ::shutdown(old->fd, kShutRdWr);
     }
     c.npid = req.npid();
     c.title = req.title_id();
@@ -865,7 +895,7 @@ Error CmdWorldInfoList(Client& c, const std::string& in, std::string& out) {
 void Handle(Client& c, uint16_t cmd, uint64_t id, const std::string& in) {
     std::string body;
     Error err = NoError;
-    if (cmd == Terminate) { ::shutdown(c.fd, SHUT_RDWR); return; }
+    if (cmd == Terminate) { ::shutdown(c.fd, kShutRdWr); return; }
     if (!c.authed && cmd != Login && cmd != Create) {
         err = Unauthorized;
     } else switch (cmd) {
@@ -923,7 +953,7 @@ void Handle(Client& c, uint16_t cmd, uint64_t id, const std::string& in) {
     SendRaw(c.fd, Packet(Reply, cmd, id, payload));
 }
 
-void Disconnect(int fd) {
+void Disconnect(SockFd fd) {
     auto it = g_clients.find(fd);
     if (it == g_clients.end()) return;
     Client& c = it->second;
@@ -939,17 +969,17 @@ void Disconnect(int fd) {
             SendRaw(ofd, Packet(Notification, FriendStatus, 0, Blob(n)));
         }
     }
-    ::close(fd);
+    CloseSock(fd);
     g_clients.erase(it);
 }
 
 // The UDP port: a ping (cmd 1, online id, local address) behind the signaling vport header is
 // answered with the address and port it came from, which the server keeps for the npid.
-void HandleUdp(int sock) {
+void HandleUdp(SockFd sock) {
     char buf[2048];
     sockaddr_in from{};
     socklen_t len = sizeof(from);
-    const ssize_t n = ::recvfrom(sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &len);
+    const auto n = ::recvfrom(sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &len);
     if (n < 4 + 21 || std::memcmp(buf, "\xff\xff\xff\xff", 4) != 0 || buf[4] != 0x01) return;
     char id[17]{};
     std::memcpy(id, buf + 5, 16);
@@ -979,33 +1009,41 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--verbose")) g_verbose = true;
         else { std::fprintf(stderr, "usage: %s [--port 31313] [--bind ADDRESS] [--verbose]\n", argv[0]); return 2; }
     }
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::fprintf(stderr, "gvnet: WSAStartup failed\n");
+        return 1;
+    }
+#else
     signal(SIGPIPE, SIG_IGN);
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (inet_pton(AF_INET, bind_addr.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad address\n"); return 2; }
-    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    const SockFd listener = ::socket(AF_INET, SOCK_STREAM, 0);
     const int one = 1;
-    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
     if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) || ::listen(listener, 16)) {
         std::perror("gvnet: TCP");
         return 1;
     }
-    const int udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+    const SockFd udp = ::socket(AF_INET, SOCK_DGRAM, 0);
     addr.sin_port = htons(static_cast<uint16_t>(port + 1));
     if (::bind(udp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) { std::perror("gvnet: UDP"); return 1; }
     LOG("listening on %s, TCP %u and UDP %u", bind_addr.c_str(), port, port + 1);
 
     for (;;) {
-        std::vector<pollfd> fds{{listener, POLLIN, 0}, {udp, POLLIN, 0}};
+        std::vector<PollFd> fds{{listener, POLLIN, 0}, {udp, POLLIN, 0}};
         for (const auto& [fd, c] : g_clients) fds.push_back({fd, POLLIN, 0});
-        if (::poll(fds.data(), fds.size(), -1) < 0) continue;
+        if (PollSocks(fds.data(), fds.size(), -1) < 0) continue;
         if (fds[0].revents & POLLIN) {
             sockaddr_in peer{};
             socklen_t len = sizeof(peer);
-            const int fd = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &len);
-            if (fd >= 0) {
-                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            const SockFd fd = ::accept(listener, reinterpret_cast<sockaddr*>(&peer), &len);
+            if (fd != kInvalidSock) {
+                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
                 Client c;
                 c.fd = fd;
                 char ip[INET_ADDRSTRLEN];
@@ -1020,9 +1058,9 @@ int main(int argc, char** argv) {
         if (fds[1].revents & POLLIN) HandleUdp(udp);
         for (size_t i = 2; i < fds.size(); ++i) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-            const int fd = fds[i].fd;
+            const SockFd fd = fds[i].fd;
             char buf[65536];
-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            const auto n = ::recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) { Disconnect(fd); continue; }
             auto it = g_clients.find(fd);
             if (it == g_clients.end()) continue;

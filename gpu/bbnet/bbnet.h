@@ -26,13 +26,23 @@ typedef struct BbNetHost {
     int32_t (*thread_join)(void *thread, void **result);
 } BbNetHost;
 
+#ifdef _WIN32
+#ifdef bbnet_EXPORTS
+#define BBNET_API __declspec(dllexport)
+#else
+#define BBNET_API
+#endif
+#else
+#define BBNET_API __attribute__((visibility("default")))
+#endif
+
 /* Registers the libraries; 0 on success, else the module cannot run (the game stays offline). */
 typedef int (*BbNetInitFn)(const BbNetHost *host);
-int bbnet_init(const BbNetHost *host);
+BBNET_API int bbnet_init(const BbNetHost *host);
 
 /* The module's function for an imported NID ("NID#lib#mod"), or 0. */
 typedef uintptr_t (*BbNetResolveFn)(const char *scoped_nid);
-uintptr_t bbnet_resolve(const char *scoped_nid);
+BBNET_API uintptr_t bbnet_resolve(const char *scoped_nid);
 
 #ifdef __cplusplus
 }
