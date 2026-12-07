@@ -294,10 +294,7 @@ int posix_pthread_join(PthreadT thread, void** ret) {
 
 #ifdef _WIN32
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
-    static const auto start = std::chrono::steady_clock::now();
-    return u64(std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now() - start)
-                   .count());
+    return g_host.process_time_us ? g_host.process_time_us() : 0;
 }
 s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
     std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
@@ -305,12 +302,11 @@ s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
 }
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
     if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
-    *ver = 0x07500001;
+    *ver = s32(g_host.sdk_version);
     return ORBIS_OK;
 }
 int* PS4_SYSV_ABI __Error() {
-    static thread_local int tl_err = 0;
-    return &tl_err;
+    return g_host.errno_loc ? reinterpret_cast<int*>(g_host.errno_loc()) : nullptr;
 }
 #endif
 
@@ -525,13 +521,18 @@ extern "C" BBNET_API uintptr_t bbnet_resolve(const char* scoped_nid) {
 }
 
 extern "C" BBNET_API int bbnet_init(const BbNetHost* host) {
-    if (!host || host->abi != BBNET_ABI_VERSION || !host->thread_spawn || !host->thread_join) {
+    if (!host || host->abi != BBNET_ABI_VERSION || !host->thread_spawn || !host->thread_join ||
+        !host->process_time_us || !host->errno_loc) {
         std::printf("Online: the runtime and the online module are from different versions\n");
         return -1;
     }
 #ifdef _WIN32
     WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    const int wsa_err = WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (wsa_err != 0) {
+        std::printf("Online: WSAStartup failed (%d)\n", wsa_err);
+        return -1;
+    }
 #endif
     g_host = *host;
     Configure(host->app0, host->serial, host->title, host->app_ver);

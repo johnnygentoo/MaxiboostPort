@@ -15,12 +15,17 @@
 #include <unistd.h>
 
 static char game_folder[PATH_MAX], game_serial[16], game_title[128], game_version[16];
+static uint32_t game_sdk_version;
 
 void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version) {
     snprintf(game_folder,sizeof(game_folder),"%s",app0 ? app0 : "");
     snprintf(game_serial,sizeof(game_serial),"%s",serial ? serial : "");
     snprintf(game_title,sizeof(game_title),"%s",title ? title : "");
     snprintf(game_version,sizeof(game_version),"%s",version ? version : "");
+}
+
+void runtime_net_set_sdk_version(uint32_t sdk_version) {
+    game_sdk_version = sdk_version;
 }
 
 int runtime_net_enabled(void) {
@@ -76,7 +81,9 @@ static BbNetResolveFn module_resolve(void) {
 #ifdef _WIN32
     HMODULE module=LoadLibraryA(path);
     if (!module) {
-        printf("Online: the online module is not available (%s, err %lu): offline play\n",path,(unsigned long)GetLastError());
+        const unsigned long err=(unsigned long)GetLastError();
+        printf("Online: the online module is not available (%s, err %lu%s): offline play\n",
+               path, err, err==126 ? "; check PATH for MSYS2 CLANG64 DLLs" : "");
         return NULL;
     }
     const BbNetInitFn init=(BbNetInitFn)(uintptr_t)GetProcAddress(module,"bbnet_init");
@@ -94,7 +101,8 @@ static BbNetResolveFn module_resolve(void) {
     const BbNetHost host={
         .abi=BBNET_ABI_VERSION, .app0=game_folder, .serial=game_serial, .title=game_title,
         .app_ver=game_version, .thread_spawn=runtime_thread_spawn,
-        .thread_join=runtime_thread_join_spawned,
+        .thread_join=runtime_thread_join_spawned, .sdk_version=game_sdk_version,
+        .process_time_us=runtime_process_time_us, .errno_loc=runtime_errno,
     };
     if (!init || !found || init(&host)!=0) {
         printf("Online: %s did not start: offline play\n",path);

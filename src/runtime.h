@@ -111,6 +111,8 @@ uintptr_t runtime_services_resolve(const char *name);
 uintptr_t runtime_json_resolve(const char *name);
 /* Online play (runtime_net.c, BB_ONLINE=1): the online module answers the network and PSN imports. */
 void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version);
+void runtime_net_set_sdk_version(uint32_t sdk_version);
+uint64_t runtime_process_time_us(void);
 int runtime_net_enabled(void);
 int runtime_net_symbol(const char *symbol);
 uintptr_t runtime_net_resolve(const char *name);

@@ -63,6 +63,8 @@ static uint64_t tls_offset(void) { return (tls_memsz+tls_align-1)&~(tls_align-1)
 static DWORD win_tls_slot = TLS_OUT_OF_INDEXES;
 static uint32_t win_tls_teb_off = 0;
 
+/* Runs after implicitly linked DLLs' DllMain (e.g. SDL3/vulkan-1) but before main() and
+ * dynamically loaded DLLs/Vulkan ICDs, so we claim an inline TEB slot (< 64) before ICDs load. */
 __attribute__((constructor(101)))
 static void ensure_win_tls_slot(void) {
     if (win_tls_slot != TLS_OUT_OF_INDEXES) return;

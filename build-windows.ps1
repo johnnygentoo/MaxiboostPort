@@ -47,7 +47,9 @@ Write-Host "Building libbbgpu.a..."
 ninja -C out/gpu-win bbgpu
 if ($LASTEXITCODE -ne 0) { throw "Ninja bbgpu build failed" }
 
-if (-not $NoNet -and (Select-String -Path "out/gpu-win/build.ninja" -Pattern "^build bbnet: phony" -Quiet)) {
+if ($NoNet) {
+    Remove-Item -Force -ErrorAction SilentlyContinue "out/libbbnet.dll", "out/gvnet-server.exe"
+} elseif (Select-String -Path "out/gpu-win/build.ninja" -Pattern "^build bbnet: phony" -Quiet) {
     Write-Host "Building libbbnet.dll and gvnet-server.exe..."
     ninja -C out/gpu-win bbnet gvnet-server
     if ($LASTEXITCODE -ne 0) { throw "Ninja bbnet/gvnet-server build failed" }

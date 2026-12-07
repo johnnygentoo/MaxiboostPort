@@ -15,11 +15,20 @@ public:
     Thread() = default;
     ~Thread() { Stop(); }
     void Run(std::function<void(std::stop_token)>&& func) {
-        std::lock_guard lock(mutex);
-        thread = std::jthread([func = std::move(func)](std::stop_token stop) {
-            runtime_thread_attach_host("bb:hle");
-            func(stop);
-        });
+        std::jthread prev;
+        {
+            std::lock_guard lock(mutex);
+            prev = std::move(thread);
+            thread = std::jthread([func = std::move(func)](std::stop_token stop) {
+                runtime_thread_attach_host("bb:hle");
+                func(stop);
+            });
+        }
+        if (prev.joinable()) {
+            prev.request_stop();
+            if (prev.get_id() == std::this_thread::get_id()) prev.detach();
+            else prev.join();
+        }
     }
     // A thread may stop its own Thread object (AvPlayer does); it detaches instead of joining.
     void Join() {

@@ -1022,16 +1022,33 @@ int main(int argc, char** argv) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (inet_pton(AF_INET, bind_addr.c_str(), &addr.sin_addr) != 1) { std::fprintf(stderr, "bad address\n"); return 2; }
+    auto log_sock_err = [](const char* label) {
+#ifdef _WIN32
+        std::fprintf(stderr, "%s: WSA error %d\n", label, WSAGetLastError());
+#else
+        std::perror(label);
+#endif
+    };
     const SockFd listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listener == kInvalidSock) { log_sock_err("gvnet: TCP socket"); return 1; }
     const int one = 1;
+#ifdef _WIN32
+    // SO_REUSEADDR on Windows allows port hijacking; use SO_EXCLUSIVEADDRUSE instead.
+    ::setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+#else
     ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
     if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) || ::listen(listener, 16)) {
-        std::perror("gvnet: TCP");
+        log_sock_err("gvnet: TCP");
         return 1;
     }
     const SockFd udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp == kInvalidSock) { log_sock_err("gvnet: UDP socket"); return 1; }
+#ifdef _WIN32
+    ::setsockopt(udp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
     addr.sin_port = htons(static_cast<uint16_t>(port + 1));
-    if (::bind(udp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) { std::perror("gvnet: UDP"); return 1; }
+    if (::bind(udp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) { log_sock_err("gvnet: UDP"); return 1; }
     LOG("listening on %s, TCP %u and UDP %u", bind_addr.c_str(), port, port + 1);
 
     for (;;) {

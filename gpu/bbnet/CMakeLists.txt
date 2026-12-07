@@ -32,16 +32,13 @@ endif()
 target_compile_options(bbnet PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden
     -Wno-deprecated-declarations -Wno-missing-field-initializers)
 if (WIN32)
-    # shadPS4's network epoll layer uses wepoll on Windows.
+    # shadPS4's network epoll layer uses wepoll on Windows (pinned to v1.5.8 commit).
     include(FetchContent)
     FetchContent_Declare(wepoll
         GIT_REPOSITORY https://github.com/piscisaureus/wepoll.git
-        GIT_TAG v1.5.8
+        GIT_TAG 0598a791bf9cbbf480793d778930fc635b044980
         GIT_SHALLOW TRUE)
-    FetchContent_GetProperties(wepoll)
-    if (NOT wepoll_POPULATED)
-        FetchContent_Populate(wepoll)
-    endif()
+    FetchContent_MakeAvailable(wepoll)
     add_library(wepoll STATIC "${wepoll_SOURCE_DIR}/wepoll.c")
     target_include_directories(wepoll PUBLIC "${wepoll_SOURCE_DIR}")
     target_link_libraries(wepoll PRIVATE ws2_32)

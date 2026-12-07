@@ -688,6 +688,9 @@ int main(int argc, char **argv) {
     }
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    uint64_t sdk=0;
+    if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
+    runtime_net_set_sdk_version((uint32_t)sdk);
     if (!cpu_only) {
         char title[128]="MAXIBOOST ON", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
@@ -695,8 +698,6 @@ int main(int argc, char **argv) {
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
-        uint64_t sdk=0;
-        if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
