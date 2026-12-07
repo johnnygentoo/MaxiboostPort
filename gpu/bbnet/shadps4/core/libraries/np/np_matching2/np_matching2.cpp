@@ -2,10 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #include <cstring>
 #include <memory>
 
@@ -1072,18 +1080,28 @@ int PS4_SYSV_ABI sceNpMatching2SignalingGetLocalNetInfo(void* info) {
     u32 addr = netinfo->GetExternalIp();
     if (addr == 0) {
         if (const u32 server = GetMmServerAddr(); server != 0) {
+#ifdef _WIN32
+            const SOCKET fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            const bool fd_ok = fd != INVALID_SOCKET;
+#else
             const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            const bool fd_ok = fd >= 0;
+#endif
             sockaddr_in sa{};
             sa.sin_family = AF_INET;
             sa.sin_addr.s_addr = server;
             sa.sin_port = htons(9);
             socklen_t len = sizeof(sa);
-            if (fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0 &&
+            if (fd_ok && ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0 &&
                 ::getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) == 0) {
                 addr = sa.sin_addr.s_addr;
             }
-            if (fd >= 0) {
+            if (fd_ok) {
+#ifdef _WIN32
+                ::closesocket(fd);
+#else
                 ::close(fd);
+#endif
             }
         }
     }

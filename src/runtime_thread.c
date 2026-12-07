@@ -7,15 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <errno.h>
 #include <unistd.h>
+#ifndef _WIN32
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <asm/prctl.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define ATTR_MAGIC UINT32_C(0x41545452)
 #define STACK_MARGIN (256*1024)
@@ -58,14 +59,81 @@ void runtime_set_main_tls(const void *data,uint64_t filesz,uint64_t memsz,uint64
     tls_template=data; tls_filesz=filesz; tls_memsz=memsz; tls_align=align ? align : 16;
 }
 static uint64_t tls_offset(void) { return (tls_memsz+tls_align-1)&~(tls_align-1); }
+#ifdef _WIN32
+static DWORD win_tls_slot = TLS_OUT_OF_INDEXES;
+static uint32_t win_tls_teb_off = 0;
+
+/* Runs after implicitly linked DLLs' DllMain (e.g. SDL3/vulkan-1) but before main() and
+ * dynamically loaded DLLs/Vulkan ICDs, so we claim an inline TEB slot (< 64) before ICDs load. */
+__attribute__((constructor(101)))
+static void ensure_win_tls_slot(void) {
+    if (win_tls_slot != TLS_OUT_OF_INDEXES) return;
+    DWORD slot = TlsAlloc();
+    if (slot == TLS_OUT_OF_INDEXES || slot >= 64) {
+        fprintf(stderr, "STOP: TlsAlloc returned %lu (need inline TEB slot < 64)\n", (unsigned long)slot);
+        exit(21);
+    }
+    uint32_t off = 0x1480u + slot * 8u;
+    void *prev = TlsGetValue(slot);
+    void *magic = (void *)(uintptr_t)0x1122334455667788ull;
+    TlsSetValue(slot, magic);
+    void *read_back = NULL;
+    __asm__ volatile("movq %%gs:(%1), %0" : "=r"(read_back) : "r"((uintptr_t)off));
+    TlsSetValue(slot, prev);
+    if (read_back != magic) {
+        fprintf(stderr, "STOP: Windows TEB TLS slot verification failed (slot=%lu, off=%#x, got=%p)\n",
+                (unsigned long)slot, off, read_back);
+        exit(21);
+    }
+    win_tls_slot = slot;
+    win_tls_teb_off = off;
+}
+
+uint32_t bb_win_tls_teb_offset(void) {
+    ensure_win_tls_slot();
+    return win_tls_teb_off;
+}
+
+void bb_win_tls_set(void *tcb) {
+    ensure_win_tls_slot();
+    if (!TlsSetValue(win_tls_slot, tcb)) {
+        fprintf(stderr, "STOP: TlsSetValue failed (%lu)\n", (unsigned long)GetLastError());
+        exit(21);
+    }
+}
+
+void bb_win_patch_guest_tls(unsigned char *base, uint64_t size) {
+    uint32_t off = bb_win_tls_teb_offset();
+    uint64_t patched = 0;
+    for (uint64_t i = 0; i + 9 <= size; ++i) {
+        if ((base[i] == 0x64 || base[i] == 0x65) &&
+            base[i+1] == 0x48 && base[i+2] == 0x8b && base[i+3] == 0x04 && base[i+4] == 0x25 &&
+            base[i+5] == 0x00 && base[i+6] == 0x00 && base[i+7] == 0x00 && base[i+8] == 0x00) {
+            base[i] = 0x65;
+            memcpy(base + i + 5, &off, 4);
+            ++patched;
+            i += 8;
+        }
+    }
+    printf("Runtime: Windows TLS patched %llu guest loads -> gs:[%#x] (slot %lu)\n",
+           (unsigned long long)patched, off, (unsigned long)win_tls_slot);
+}
+
+static void set_gs(void *base) { bb_win_tls_set(base); }
+#else
 static void set_gs(void *base) {
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
 }
+#endif
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
 static void attach(GuestThread *t) {
     uint64_t offset=tls_offset();
     size_t total=offset+256;
+#ifdef _WIN32
+    unsigned char *block=_aligned_malloc((total+63)&~(size_t)63,64);
+#else
     unsigned char *block=aligned_alloc(64,(total+63)&~(size_t)63);
+#endif
     if (!block) { fputs("Cannot allocate guest TLS\n",stderr); exit(1); }
     memset(block,0,total);
     if (tls_filesz) memcpy(block,tls_template,tls_filesz);
@@ -214,15 +282,35 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
 
 /* Linux thread names hold 15 characters; longer ones would be rejected. */
 static void set_host_name(const char *name) {
+#ifdef _WIN32
+    wchar_t wname[32];
+    int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 32);
+    if (n > 0) SetThreadDescription(GetCurrentThread(), wname);
+#else
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
     pthread_setname_np(pthread_self(),host);
+#endif
 }
 /* Calls fn(arg) with rsp at stack_top (16-byte aligned), then returns on the caller's stack: a
  * thread created with a stack of the game's own (scePthreadAttrSetstack) runs its guest code on
  * it, as on a PS4 (MAXIBOOST ON reads its callers' frames there, above the entry's own). The
  * thread's exit (longjmp to host_start) leaves it as any return does. */
 void *runtime_call_on_stack(void *(ABI *fn)(void *),void *arg,uintptr_t stack_top);
+#ifdef _WIN32
+__asm__(".text\n.globl runtime_call_on_stack\n"
+        "runtime_call_on_stack:\n"
+        "  push %rbp\n  mov %rsp,%rbp\n"
+        "  push %rbx\n  push %rdi\n  push %rsi\n"
+        "  push %r12\n  push %r13\n  push %r14\n  push %r15\n"
+        "  mov %r8,%rsp\n  and $-16,%rsp\n"
+        "  mov %rcx,%rax\n  mov %rdx,%rdi\n"
+        "  call *%rax\n"
+        "  lea -56(%rbp),%rsp\n"
+        "  pop %r15\n  pop %r14\n  pop %r13\n  pop %r12\n"
+        "  pop %rsi\n  pop %rdi\n  pop %rbx\n"
+        "  pop %rbp\n  ret\n");
+#else
 __asm__(".text\n.globl runtime_call_on_stack\n.type runtime_call_on_stack,@function\n"
         "runtime_call_on_stack:\n"
         "  push %rbp\n  mov %rsp,%rbp\n"
@@ -231,6 +319,7 @@ __asm__(".text\n.globl runtime_call_on_stack\n.type runtime_call_on_stack,@funct
         "  call *%rax\n"
         "  mov %rbp,%rsp\n  pop %rbp\n  ret\n"
         ".size runtime_call_on_stack,.-runtime_call_on_stack\n");
+#endif
 /* libc.prx's thread-exit hook (_sceKernelSetThreadDtors): its thread_local destructors. A
  * newer libc (MAXIBOOST ON's) registers it with libkernel, which calls it as a thread ends. */
 static void (ABI *thread_dtors)(void);
@@ -238,9 +327,25 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
-    if (!setjmp(t->exit_jump))
-        t->result=t->attr.stack_address ? runtime_call_on_stack(t->entry,t->argument,t->attr.stack_address+t->attr.stack)
-                                        : t->entry(t->argument);
+#ifdef _WIN32
+    uint64_t orig_base=0, orig_limit=0;
+    bb_win_get_stack_limits(&orig_base, &orig_limit);
+    if (!_setjmp(t->exit_jump, NULL)) {
+#else
+    if (!setjmp(t->exit_jump)) {
+#endif
+        if (t->attr.stack_address) {
+#ifdef _WIN32
+            bb_win_set_stack_limits(t->attr.stack_address+t->attr.stack, t->attr.stack_address);
+#endif
+            t->result=runtime_call_on_stack(t->entry,t->argument,t->attr.stack_address+t->attr.stack);
+        } else {
+            t->result=t->entry(t->argument);
+        }
+    }
+#ifdef _WIN32
+    bb_win_set_stack_limits(orig_base, orig_limit);
+#endif
     if (thread_dtors) thread_dtors();
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
@@ -260,9 +365,20 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     uint64_t stack=t->attr.stack<MIN_STACK ? MIN_STACK : t->attr.stack;
     /* Stacks below 1 TiB as on PS4; guest code may pack stack addresses. */
     size_t stack_bytes=(size_t)stack+STACK_MARGIN;
+#ifdef _WIN32
+    if (!t->attr.stack_address) {
+        void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
+        if (stack_memory) {
+            t->attr.stack_address=(uintptr_t)stack_memory;
+            t->attr.stack=stack_bytes;
+        }
+    }
+    pthread_attr_setstacksize(&host,stack_bytes);
+#else
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
     if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
     else pthread_attr_setstacksize(&host,stack_bytes);
+#endif
     publish(t);
     /* Publish the handle before the thread can run and inspect itself. */
     *out=t;
@@ -419,9 +535,3 @@ void runtime_thread_report(void) {
     printf("Runtime: guest threads created=%zu, exited=%zu, joined=%zu\n",created,exited,joined_count);
     pthread_mutex_unlock(&lock);
 }
-#else
-uintptr_t runtime_thread_resolve(const char *name) { (void)name; return 0; }
-void runtime_thread_report(void) {}
-void runtime_thread_attach_main(void) {}
-void runtime_set_main_tls(const void *d,uint64_t f,uint64_t m,uint64_t a) { (void)d;(void)f;(void)m;(void)a; }
-#endif

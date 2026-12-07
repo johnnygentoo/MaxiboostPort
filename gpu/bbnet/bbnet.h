@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define BBNET_ABI_VERSION 1
+#define BBNET_ABI_VERSION 2
 
 /* What the runtime gives the module: the game's identity (param.sfo, its folder for
  * sce_sys/npbind.dat) and guest threads for the NP libraries' callbacks into the game. */
@@ -24,15 +24,28 @@ typedef struct BbNetHost {
     int32_t (*thread_spawn)(void **thread, void *(__attribute__((sysv_abi)) *entry)(void *),
                             void *argument, uint64_t stack_size, const char *name);
     int32_t (*thread_join)(void *thread, void **result);
+    uint32_t sdk_version;               /* game's compiled PS4 SDK version from procparam */
+    uint64_t (*process_time_us)(void);  /* monotonic process time in microseconds */
+    int32_t *(*errno_loc)(void);        /* per-thread guest errno slot */
 } BbNetHost;
+
+#ifdef _WIN32
+#ifdef bbnet_EXPORTS
+#define BBNET_API __declspec(dllexport)
+#else
+#define BBNET_API
+#endif
+#else
+#define BBNET_API __attribute__((visibility("default")))
+#endif
 
 /* Registers the libraries; 0 on success, else the module cannot run (the game stays offline). */
 typedef int (*BbNetInitFn)(const BbNetHost *host);
-int bbnet_init(const BbNetHost *host);
+BBNET_API int bbnet_init(const BbNetHost *host);
 
 /* The module's function for an imported NID ("NID#lib#mod"), or 0. */
 typedef uintptr_t (*BbNetResolveFn)(const char *scoped_nid);
-uintptr_t bbnet_resolve(const char *scoped_nid);
+BBNET_API uintptr_t bbnet_resolve(const char *scoped_nid);
 
 #ifdef __cplusplus
 }

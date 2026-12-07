@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
@@ -36,7 +35,11 @@ static void host_check(int e) {
 }
 static uint64_t now_ns(void) {
     struct timespec t;
+#ifdef _WIN32
+    clock_gettime(CLOCK_REALTIME,&t);
+#else
     clock_gettime(CLOCK_MONOTONIC,&t);
+#endif
     return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
 }
 static int matches(uint64_t pattern,uint64_t bits,uint32_t mode) {
@@ -50,7 +53,9 @@ static ABI int32_t flag_create(uint64_t *out,const char *name,uint32_t attr,uint
     if (!f) return ERR(12);
     pthread_condattr_t ca;
     host_check(pthread_condattr_init(&ca));
+#ifndef _WIN32
     host_check(pthread_condattr_setclock(&ca,CLOCK_MONOTONIC));
+#endif
     host_check(pthread_cond_init(&f->changed,&ca));
     host_check(pthread_condattr_destroy(&ca));
     snprintf(f->name,sizeof(f->name),"%s",name);
@@ -168,7 +173,3 @@ void runtime_eventflag_report(void) {
     printf("Runtime: event flags created=%zu, blocking waits=%zu, timeouts=%zu\n",created,waits,timed_out);
     pthread_mutex_unlock(&lock);
 }
-#else
-uintptr_t runtime_eventflag_resolve(const char *name) { (void)name; return 0; }
-void runtime_eventflag_report(void) {}
-#endif

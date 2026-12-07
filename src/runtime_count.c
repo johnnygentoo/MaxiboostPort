@@ -6,6 +6,9 @@
  * steps over it is not counted, and every hit costs two signals. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#ifdef _WIN32
+void runtime_count_install(unsigned char *image) { (void)image; }
+#else
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -312,3 +315,4 @@ void runtime_count_install(unsigned char *image) {
     if (!pthread_create(&thread, NULL, report, NULL)) pthread_detach(thread);
     printf("Guest counts: %d sites (BB_GUEST_COUNT)\n", site_count);
 }
+#endif

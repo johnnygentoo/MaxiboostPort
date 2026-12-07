@@ -5,8 +5,21 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
-#ifndef _WIN32
 #include <setjmp.h>
+#ifdef _WIN32
+#include "win32_compat.h"
+extern __thread jmp_buf *runtime_fault_recover;
+void runtime_restart(void);
+#else
+#include <sys/stat.h>
+static inline int bb_mkdir(const char *path, int mode) { return mkdir(path, (mode_t)mode); }
+static inline char *bb_strcasestr(const char *hay, const char *needle) { return strcasestr(hay, needle); }
+static inline long bb_localtime_gmtoff(time_t t, struct tm *out) {
+    struct tm local;
+    localtime_r(&t, &local);
+    if (out) *out = local;
+    return local.tm_gmtoff;
+}
 /* Recovery point for speculative guest memory reads on this thread (probe.c fault handler). */
 extern __thread sigjmp_buf *runtime_fault_recover;
 /* Restarts the game (in-game settings menu, render resolution change). */
@@ -98,6 +111,8 @@ uintptr_t runtime_services_resolve(const char *name);
 uintptr_t runtime_json_resolve(const char *name);
 /* Online play (runtime_net.c, BB_ONLINE=1): the online module answers the network and PSN imports. */
 void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version);
+void runtime_net_set_sdk_version(uint32_t sdk_version);
+uint64_t runtime_process_time_us(void);
 int runtime_net_enabled(void);
 int runtime_net_symbol(const char *symbol);
 uintptr_t runtime_net_resolve(const char *name);

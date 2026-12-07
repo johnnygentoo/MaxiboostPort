@@ -7,8 +7,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "bbport_platform.h"
+#ifndef _WIN32
 #include <ucontext.h>
 #include <unistd.h>
+#endif
 #include <x86intrin.h>
 
 namespace BbWriteLog {
@@ -57,7 +60,7 @@ void Note(std::uint64_t address, const void* data, std::uint64_t size, Source so
 }
 
 void Record(std::uint64_t address, const void* data, std::uint64_t size, Source source) {
-    static thread_local const std::uint32_t tid = static_cast<std::uint32_t>(gettid());
+    static thread_local const std::uint32_t tid = bb_gettid();
     Entry e{address, size, 0, __rdtsc(), source, tid};
     std::memcpy(&e.first, data, size < 8 ? size : 8);
     Push(ring, head, e);
@@ -105,6 +108,17 @@ void DumpRange(std::uint64_t address, std::uint64_t size) {
 
 extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
     using namespace BbWriteLog;
+#ifdef _WIN32
+    const auto* ctx = static_cast<const EXCEPTION_POINTERS*>(ucontext)->ContextRecord;
+    BbFreeCheck::DumpAtFault(std::uint64_t(ctx->Rax), std::uint64_t(ctx->R14));
+    if (Mode() == 0) {
+        return;
+    }
+    const std::uint64_t regs[] = {std::uint64_t(ctx->Rax), std::uint64_t(ctx->Rbx),
+                                  std::uint64_t(ctx->Rcx), std::uint64_t(ctx->Rdx),
+                                  std::uint64_t(ctx->Rsi), std::uint64_t(ctx->Rdi),
+                                  std::uint64_t(ctx->R14), std::uint64_t(ctx->R15)};
+#else
     const auto* uc = static_cast<const ucontext_t*>(ucontext);
     const auto* g = uc->uc_mcontext.gregs;
     BbFreeCheck::DumpAtFault(std::uint64_t(g[REG_RAX]), std::uint64_t(g[REG_R14]));
@@ -115,6 +129,7 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
                                   std::uint64_t(g[REG_RCX]), std::uint64_t(g[REG_RDX]),
                                   std::uint64_t(g[REG_RSI]), std::uint64_t(g[REG_RDI]),
                                   std::uint64_t(g[REG_R14]), std::uint64_t(g[REG_R15])};
+#endif
     const char* names[] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r14", "r15"};
     for (int i = 0; i < 8; ++i) {
         std::fprintf(stderr, "Write log: %s=%#llx\n", names[i], (unsigned long long)regs[i]);

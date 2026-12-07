@@ -4,13 +4,22 @@
 #include <stdexcept>
 #include "common/assert.h"
 #include "common/logging/log.h"
+#ifdef _WIN32
+#include "bbport_platform.h"
+#else
 #include <unistd.h>
+#endif
 
 // bb-probe (probe.c): set while the port restarts itself through run.sh. The device fd is closed
 // before exec; Vulkan calls failing then are not errors: this thread waits for the exec instead.
+#ifdef _WIN32
+extern "C" volatile int runtime_restarting;
+extern "C" void bb_fault_wait(const char* what);
+#else
 extern "C" __attribute__((weak)) volatile int runtime_restarting; // absent in the tests
 // bb-probe (probe.c): BB_FAULT_WAIT=1 keeps the process alive for a debugger (tools/debug_attach.sh).
 extern "C" __attribute__((weak)) void bb_fault_wait(const char* what);
+#endif
 
 // bbport: set by the pipeline cache. Draw preparation ahead of the GPU thread reads descriptors
 // the game may still be rewriting; a check failing on such a torn descriptor ends that attempt
@@ -19,19 +28,31 @@ extern "C" __attribute__((weak)) void bb_fault_wait(const char* what);
 void (*g_assert_speculative_exit)() = nullptr;
 
 void assert_fail_impl() {
+#ifdef _WIN32
+    if (runtime_restarting) {
+        for (;;) {
+            Sleep(INFINITE);
+        }
+    }
+#else
     if (&runtime_restarting && runtime_restarting) {
         for (;;) {
             pause();
         }
     }
+#endif
     if (g_assert_speculative_exit) {
         g_assert_speculative_exit();
     }
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+#ifdef _WIN32
+    bb_fault_wait("GPU library assertion");
+#else
     if (&bb_fault_wait) {
         bb_fault_wait("GPU library assertion");
     }
+#endif
     std::_Exit(23);
 }
 
