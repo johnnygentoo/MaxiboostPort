@@ -35,11 +35,15 @@
 #include <pthread.h>
 #include <x86intrin.h>
 #include <cstring>
-#include <dlfcn.h>
+#include "bbport_platform.h"
 #include <string>
 #include <fmt/format.h>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
+#ifndef _WIN32
 #include <ucontext.h>
+#endif
 #include "common/signal_context.h"
 #include "core/signals.h"
 #include <vk_mem_alloc.h>
@@ -3035,11 +3039,17 @@ bool VramTrapHandler(void* context, void* fault_address) {
             return false;
         }
     }
+#ifdef _WIN32
+    const auto* ctx = static_cast<const EXCEPTION_POINTERS*>(context)->ContextRecord;
+    const u64 rip = u64(ctx->Rip);
+    const auto* stack = reinterpret_cast<const u64*>(ctx->Rsp);
+#else
     const auto* g = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
     const u64 rip = u64(g[REG_RIP]);
+    const auto* stack = reinterpret_cast<const u64*>(g[REG_RSP]);
+#endif
     constexpr u64 Image = 0x800000000ull, ImageEnd = 0x810000000ull;
     u64 caller = 0;
-    const auto* stack = reinterpret_cast<const u64*>(g[REG_RSP]);
     for (u32 i = 0; i < 48; ++i) {
         if (stack[i] >= Image && stack[i] < ImageEnd) {
             caller = stack[i] - Image;
@@ -3073,7 +3083,7 @@ bool VramTrapHandler(void* context, void* fault_address) {
             trap.address = address;
         }
     }
-    mprotect(reinterpret_cast<void*>(block), vram_trap_block_size, PROT_READ | PROT_WRITE);
+    bb_protect_rw(reinterpret_cast<void*>(block), vram_trap_block_size);
     return true;
 }
 
@@ -3101,7 +3111,7 @@ void ReportVramTraps() {
             }
         }
         for (const u64 block : blocks) {
-            mprotect(reinterpret_cast<void*>(block), vram_trap_block_size, PROT_NONE);
+            bb_protect_none(reinterpret_cast<void*>(block), vram_trap_block_size);
         }
         static auto last = std::chrono::steady_clock::now();
         if (std::chrono::steady_clock::now() - last < std::chrono::seconds(3)) {
@@ -3273,7 +3283,7 @@ void BufferCache::QueuePromotions(u64 submitted) {
             vram_trap_block_size = block_size;
             std::scoped_lock lk{vram_trapped_mutex};
             vram_trapped[address] = block_size;
-            mprotect(reinterpret_cast<void*>(address), block_size, PROT_NONE);
+            bb_protect_none(reinterpret_cast<void*>(address), block_size);
         }
     }
     if (moved == 0) {

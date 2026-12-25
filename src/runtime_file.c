@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#ifndef _WIN32
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -63,7 +62,14 @@ static void remove_stale_temps(const char *dir,int depth) {
             int open_now=0;
             for (int i=3;i<MAX_FILES;++i) if (files[i].used && files[i].temp && !strcmp(files[i].temp,path)) open_now=1;
             if (!open_now && !unlink(path)) printf("Runtime: removed %s (a save interrupted earlier; the file it would have replaced is intact)\n",path);
+#ifdef _WIN32
+        } else if (depth<4) {
+            struct stat st;
+            if (!stat(path,&st) && S_ISDIR(st.st_mode)) remove_stale_temps(path,depth+1);
+        }
+#else
         } else if (depth<4 && e->d_type==DT_DIR) remove_stale_temps(path,depth+1);
+#endif
     }
     closedir(d);
 }
@@ -97,10 +103,10 @@ void runtime_file_configure(const char *app0,const char *user) {
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
     const char *writable[]={"temp0","download0","data"};
-    mkdir(user,0755);
+    bb_mkdir(user,0755);
     for (int i=0;i<3;++i) {
         snprintf(path,sizeof(path),"%s/%s",user,writable[i]);
-        mkdir(path,0755);
+        bb_mkdir(path,0755);
         char guest[32]; snprintf(guest,sizeof(guest),"/%s",writable[i]);
         runtime_file_mount(guest,path);
     }
@@ -165,14 +171,18 @@ static int fix_case(char *path) {
 static int host_flags(int flags) {
     int r;
     switch (flags&3) { case 0: r=O_RDONLY; break; case 1: r=O_WRONLY; break; default: r=O_RDWR; }
-    if (flags&0x4) r|=O_NONBLOCK;
     if (flags&0x8) r|=O_APPEND;
-    if (flags&0x80) r|=O_SYNC;
     if (flags&0x200) r|=O_CREAT;
     if (flags&0x400) r|=O_TRUNC;
     if (flags&0x800) r|=O_EXCL;
+#ifdef _WIN32
+    return r|O_BINARY;
+#else
+    if (flags&0x4) r|=O_NONBLOCK;
+    if (flags&0x80) r|=O_SYNC;
     if (flags&0x20000) r|=O_DIRECTORY;
     return r|O_CLOEXEC;
+#endif
 }
 static void free_listing(Listing *l) { if (l) { free(l->names); free(l->offsets); free(l->types); free(l); } }
 static Listing *list_directory(const char *path) {
@@ -193,6 +203,14 @@ static Listing *list_directory(const char *path) {
         if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
         memcpy(l->names+bytes,e->d_name,n);
         l->offsets[l->count]=bytes;
+#ifdef _WIN32
+        char full[PATH_MAX];
+        snprintf(full,sizeof(full),"%s/%s",path,e->d_name);
+        struct stat entry;
+        unsigned char gtype=0;
+        if (!stat(full,&entry)) gtype=S_ISDIR(entry.st_mode) ? 4 : S_ISREG(entry.st_mode) ? 8 : 0;
+        l->types[l->count]=gtype;
+#else
         unsigned char type=e->d_type;
         if (type==DT_LNK || type==DT_UNKNOWN) {
             struct stat entry;
@@ -200,6 +218,7 @@ static Listing *list_directory(const char *path) {
                 type=S_ISDIR(entry.st_mode) ? DT_DIR : S_ISREG(entry.st_mode) ? DT_REG : type;
         }
         l->types[l->count]=type==DT_DIR ? 4 : type==DT_REG ? 8 : type==DT_LNK ? 10 : 0;
+#endif
         ++l->count; bytes+=n;
     }
     closedir(d);
@@ -209,10 +228,18 @@ static void convert_stat(const struct stat *s,GuestStat *g) {
     memset(g,0,sizeof(*g));
     g->dev=(uint32_t)s->st_dev; g->ino=(uint32_t)s->st_ino;
     g->mode=(uint16_t)s->st_mode; g->nlink=(uint16_t)s->st_nlink;
-    g->size=s->st_size; g->blocks=s->st_blocks; g->blksize=(uint32_t)s->st_blksize;
+    g->size=s->st_size;
+#ifdef _WIN32
+    g->blocks=(s->st_size+511)/512; g->blksize=4096;
+    g->atime=(GuestTimespec){s->st_atime,0};
+    g->mtime=(GuestTimespec){s->st_mtime,0};
+    g->ctime=(GuestTimespec){s->st_ctime,0};
+#else
+    g->blocks=s->st_blocks; g->blksize=(uint32_t)s->st_blksize;
     g->atime=(GuestTimespec){s->st_atim.tv_sec,s->st_atim.tv_nsec};
     g->mtime=(GuestTimespec){s->st_mtim.tv_sec,s->st_mtim.tv_nsec};
     g->ctime=(GuestTimespec){s->st_ctim.tv_sec,s->st_ctim.tv_nsec};
+#endif
     g->birthtime=g->ctime;
 }
 static File *get(int fd) {
@@ -266,10 +293,17 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
     char *t=malloc(n), *c=strdup(path);
     if (!t || !c) { free(t); free(c); return -ENOMEM; }
     snprintf(t,n,"%s.%u.bbtmp",path,__atomic_add_fetch(&temp_serial,1,__ATOMIC_RELAXED));
+#ifdef _WIN32
+    int out=open(t,O_WRONLY|O_CREAT|O_TRUNC|O_BINARY,0644);
+    int e=out<0 ? errno : 0;
+    if (!e && exists && !(hf&O_TRUNC)) {
+        int in=open(source,O_RDONLY|O_BINARY);
+#else
     int out=open(t,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,exists ? (int)(s.st_mode&07777) : mode ? mode : 0644);
     int e=out<0 ? errno : 0;
     if (!e && exists && !(hf&O_TRUNC)) {
         int in=open(source,O_RDONLY|O_CLOEXEC);
+#endif
         if (in<0 || copy_contents(in,out)) e=errno ? errno : EIO;
         if (in>=0) close(in);
     }
@@ -289,12 +323,20 @@ static void sync_directory(const char *file) {
     char *slash=strrchr(dir,'/');
     if (!slash) return;
     *slash=0;
+#ifdef _WIN32
+    (void)dir;
+#else
     int d=open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (d>=0) { fsync(d); close(d); }
+#endif
 }
 static int commit_file(const File *f) {
     if (!f->dirty) { close(f->host); unlink(f->temp); return 0; } /* opened for writing, not written */
+#ifdef _WIN32
+    int e=bb_fsync(f->host) ? errno : 0;
+#else
     int e=fsync(f->host) ? errno : 0;
+#endif
     close(f->host);
     if (!e && rename(f->temp,f->commit)) e=errno;
     if (e) {
@@ -314,7 +356,7 @@ static void presence_map(const char *guest) {
     static pthread_mutex_t presence_lock=PTHREAD_MUTEX_INITIALIZER;
     static struct timespec last;
     static char area[8];
-    const char *dir=getenv("BB_PRESENCE_DIR"), *p=strcasestr(guest,"/map/mapstudio/");
+    const char *dir=getenv("BB_PRESENCE_DIR"), *p=bb_strcasestr(guest,"/map/mapstudio/");
     if (!dir || !dir[0] || !p) return;
     p+=strlen("/map/mapstudio/");
     if ((p[0]!='m' && p[0]!='M') || strlen(p)<6 || p[3]!='_') return;
@@ -353,6 +395,15 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     snprintf(current,sizeof(current),"%s",path);
     if (save_path(guest)) current_copy(current,sizeof(current),0);
     int host;
+#ifdef _WIN32
+    struct stat dir_st;
+    Listing *dir=NULL;
+    int is_dir=(!save_path(guest) && !stat(current,&dir_st) && S_ISDIR(dir_st.st_mode));
+    if (is_dir) {
+        host=-1;
+        dir=list_directory(current);
+    } else
+#endif
     if (save_path(guest) && (flags&3)) {
         host=open_for_commit(path,current,flags,mode,&commit,&temp);
         if (host<0) { errno=-host; host=-1; }
@@ -365,15 +416,24 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     if (save_trace() && save_path(guest))
         printf("Save trace: open(%s, flags 0x%x) -> host %d%s%s\n",guest,flags,host,temp ? ", copy " : "",temp ? temp : "");
+#ifdef _WIN32
+    if (host<0 && !is_dir) {
+#else
     if (host<0) {
+#endif
         e=errno;
         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
         return -e;
     }
     presence_map(guest);
-    struct stat s;
+    struct stat s={0};
+#ifdef _WIN32
+    if (is_dir) s=dir_st;
+    else if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+#else
     Listing *dir=NULL;
     if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+#endif
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
@@ -391,7 +451,11 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     if (mod_trace && mod_trace[0]=='1' && mod_root) {
         char actual[PATH_MAX],root[PATH_MAX];
         static unsigned traced;
+#ifdef _WIN32
+        if (_fullpath(actual,path,sizeof(actual)) && _fullpath(root,mod_root,sizeof(root))) {
+#else
         if (realpath(path,actual) && realpath(mod_root,root)) {
+#endif
             size_t n=strlen(root);
             if (!strncmp(actual,root,n) && actual[n]=='/' &&
                 __atomic_fetch_add(&traced,1,__ATOMIC_RELAXED)<32)
@@ -447,7 +511,11 @@ static void touch_for_write(void *buffer,uint64_t size) {
 static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int positional) {
     ssize_t n=-1;
     for (int attempt=0; attempt<8; ++attempt) {
+#ifdef _WIN32
+        n=positional ? bb_pread(h,buffer,size,offset) : read(h,buffer,(unsigned)size);
+#else
         n=positional ? pread(h,buffer,size,offset) : read(h,buffer,size);
+#endif
         if (n>=0 || errno!=EFAULT) break;
         touch_for_write(buffer,size);
     }
@@ -497,7 +565,11 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
     int h=host_fd_written(fd);
     if (h<0) return -EBADF;
     touch_for_read(buffer,size);
+#ifdef _WIN32
+    int64_t n=bb_pwrite(h,buffer,size,offset);
+#else
     ssize_t n=pwrite(h,buffer,size,offset);
+#endif
     return n<0 ? -errno : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
@@ -568,7 +640,7 @@ static int64_t path_op(const char *guest,int op,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
-    int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
+    int r= op==0 ? bb_mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
     r=r ? -errno : 0;
     if (save_trace() && save_path(guest)) printf("Save trace: %s(%s) -> %d\n",op==0 ? "mkdir" : op==1 ? "rmdir" : "unlink",guest,r);
     return r;
@@ -597,7 +669,11 @@ static int64_t do_truncate(const char *guest,int64_t length) {
     if (save_trace() && save_path(guest)) printf("Save trace: truncate(%s, %lld)\n",guest,(long long)length);
     return truncate(path,length) ? -errno : 0;
 }
+#ifdef _WIN32
+static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return bb_fsync(h) ? -errno : 0; }
+#else
 static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+#endif
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -681,8 +757,3 @@ void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
 }
-#else
-uintptr_t runtime_file_resolve(const char *name) { (void)name; return 0; }
-void runtime_file_report(void) {}
-void runtime_file_configure(const char *a,const char *u) { (void)a; (void)u; }
-#endif

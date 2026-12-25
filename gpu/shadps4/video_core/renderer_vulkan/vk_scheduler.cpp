@@ -9,8 +9,10 @@
 #include <unordered_map>
 #include <cstring>
 #include <string>
-#include <dlfcn.h>
+#include "bbport_platform.h"
+#ifndef _WIN32
 #include <execinfo.h>
+#endif
 #include <unistd.h>
 #include <functional>
 
@@ -57,20 +59,22 @@ void ReportProducer(const char* what, u32 other, const char* other_where, const 
     if (producer_reports.fetch_add(1, std::memory_order_relaxed) >= 8) {
         return;
     }
-    const u32 self = u32(gettid());
+    const u32 self = bb_gettid();
     std::fprintf(stderr,
                  "Scheduler: %s: thread %u (%s) entering %s while thread %u (%s) is in %s\n",
                  what, self, ThreadName(self).c_str(), where, other, ThreadName(other).c_str(),
                  other_where ? other_where : "?");
+#ifndef _WIN32
     void* frames[24];
     const int depth = backtrace(frames, 24);
     backtrace_symbols_fd(frames, depth, 2);
+#endif
 }
 } // namespace
 
 void Scheduler::ProducerScope::Enter(const char* where) noexcept {
     previous_where = producer_scope_where;
-    static thread_local const u32 tid = u32(gettid());
+    static thread_local const u32 tid = bb_gettid();
     producer_scope_where = where;
     u32 expected = 0;
     if (scheduler.producer_tid.compare_exchange_strong(expected, tid,
@@ -526,7 +530,7 @@ void Scheduler::HandOver() {
         inside && (std::strcmp(inside, "Record") == 0 || std::strcmp(inside, "RecordData") == 0 ||
                    std::strcmp(inside, "RecordOrdered") == 0 ||
                    std::strcmp(inside, "RetireChunk") == 0)) {
-        ReportProducer("REENTERED recording", u32(gettid()), inside, "HandOver");
+        ReportProducer("REENTERED recording", bb_gettid(), inside, "HandOver");
     }
     ProducerScope producer{*this, "HandOver"};
     if (!record_chunk || !ordered_chunk) {

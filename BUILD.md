@@ -118,3 +118,33 @@ This writes `tools/gvnet-server/out/gvnet-server`. How to install and start it i
   and applies the patches again.
 - **pkgextract fails** (`out/pkgextract-build.log`): only *Install from PKG* is affected. Install
   the game from a folder instead.
+
+## Building on Windows (Experimental)
+
+Windows x86-64 builds are supported via **MSYS2 CLANG64** (Clang + LLD + Ninja + CMake + Vulkan + SDL3 + FFmpeg + FreeType).
+
+1. Install [MSYS2](https://www.msys2.org/) (default path `C:\msys64`).
+2. Install the `CLANG64` toolchain and libraries from an MSYS2 shell:
+
+```bash
+pacman -S --needed \
+  mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld \
+  mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-pkgconf \
+  mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader \
+  mingw-w64-clang-x86_64-glslang mingw-w64-clang-x86_64-vulkan-memory-allocator \
+  mingw-w64-clang-x86_64-fmt mingw-w64-clang-x86_64-boost mingw-w64-clang-x86_64-robin-map \
+  mingw-w64-clang-x86_64-xxhash mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-zydis \
+  mingw-w64-clang-x86_64-ffmpeg mingw-w64-clang-x86_64-freetype mingw-w64-clang-x86_64-zlib
+```
+
+3. Build and run the Windows runtime self-test from PowerShell:
+
+```powershell
+.\build-windows.ps1 -Test
+```
+
+4. Launch with your own legal `CUSA18758` (1.15) dump:
+
+```powershell
+.\run-windows.ps1 -GameDir "C:\path\to\CUSA18758"
+```

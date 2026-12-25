@@ -13,12 +13,40 @@
 #include <limits.h>
 #include <pthread.h>
 #include <time.h>
-#ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
+#include <unistd.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <ucontext.h>
-#include <unistd.h>
+#else
+#ifndef MAP_FAILED
+#define MAP_FAILED ((void *)-1)
+#endif
+typedef PVOID (WINAPI *PFN_VirtualAlloc2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+typedef PVOID (WINAPI *PFN_MapViewOfFile3)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+static HANDLE win_pool_handle;
+static PFN_VirtualAlloc2 pfn_VirtualAlloc2;
+static PFN_MapViewOfFile3 pfn_MapViewOfFile3;
+static void win_mem_init_fns(void) {
+    if (pfn_VirtualAlloc2) return;
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    if (kb) {
+        pfn_VirtualAlloc2 = (PFN_VirtualAlloc2)(uintptr_t)GetProcAddress(kb, "VirtualAlloc2");
+        pfn_MapViewOfFile3 = (PFN_MapViewOfFile3)(uintptr_t)GetProcAddress(kb, "MapViewOfFile3");
+    }
+}
+static int win_protect_range(void *addr, size_t size, int prot) {
+    DWORD old = 0;
+    return VirtualProtect(addr, size, bb_win_prot(prot), &old) ? 0 : -1;
+}
+static int win_unmap_range(void *addr, size_t size) {
+    (void)size;
+    if (UnmapViewOfFile(addr)) return 0;
+    if (VirtualFree(addr, 0, MEM_RELEASE)) return 0;
+    return 0; /* already unmapped or sub-range of a larger view */
+}
+#endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. BB_DMEM_MB raises it (the resolution
  * patches above 1080p need about 4 GiB more; run.sh sets it). */
 static uint64_t pool_size_bytes(void) {
@@ -107,10 +135,12 @@ static const Region *region_at(uint64_t phys, uint64_t *next) {
 static void add_region(uint64_t phys, uint64_t size) {
     if (region_count==MAX_REGIONS) return;
     int fd=chunk_alloc(phys,size);
+#ifndef _WIN32
     if (fd>=0 && mmap(backing_base+phys,size,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==MAP_FAILED) {
         close(fd);
         fd=-1;
     }
+#endif
     size_t i=region_count;
     while (i>0 && regions[i-1].phys>phys) { regions[i]=regions[i-1]; --i; }
     regions[i]=(Region){phys,size,fd>=0 || fd==CHUNK_IMPORTED ? fd : -2};
@@ -136,6 +166,18 @@ static int host_prot(int prot) {
 }
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
 static int pool(void) {
+#ifdef _WIN32
+    if (win_pool_handle) return 0;
+    win_mem_init_fns();
+    uint64_t total = POOL_SIZE + FLEX_SPAN;
+    win_pool_handle = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                         (DWORD)(total >> 32), (DWORD)total, NULL);
+    if (!win_pool_handle) return -1;
+    void *view = MapViewOfFile(win_pool_handle, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)total);
+    if (!view) return -1;
+    backing_base = view;
+    return 0;
+#else
     if (pool_fd>=0) return 0;
     pool_fd=memfd_create("bb-guest-memory", MFD_CLOEXEC);
     if (pool_fd<0 || ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) return -1;
@@ -146,6 +188,7 @@ static int pool(void) {
     if (!chunk_fds) return -1;
     for (uint64_t c=0;c<=POOL_SIZE/CHUNK;++c) chunk_fds[c]=-1;
     return 0;
+#endif
 }
 /* Size of direct memory chunk c (the last one may be shorter). */
 static uint64_t chunk_size(uint64_t c) {
@@ -172,15 +215,34 @@ static void ensure_chunks(uint64_t phys, uint64_t size) {
     for (uint64_t c=phys/CHUNK;c<=last;++c) {
         if (chunk_fds[c]!=-1) continue;
         int fd=chunk_alloc ? chunk_alloc(c*CHUNK,chunk_size(c)) : -1;
+#ifndef _WIN32
         if (fd>=0 && mmap(backing_base+c*CHUNK,chunk_size(c),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==MAP_FAILED) {
             close(fd);
             fd=-1;
         }
+#endif
         chunk_fds[c]=fd>=0 || fd==CHUNK_IMPORTED ? fd : -2;
     }
 }
 /* mmap of direct or flexible memory at phys, split where it crosses chunks. */
 static void *map_phys(uintptr_t address, uint64_t size, int prot, uint64_t phys) {
+#ifdef _WIN32
+    win_unmap_range((void *)address, (size_t)size);
+    if (pfn_VirtualAlloc2 && pfn_MapViewOfFile3 && win_pool_handle &&
+        (address & 0xFFFFu) == 0 && (phys & 0xFFFFu) == 0 && (size & 0xFFFFu) == 0) {
+        void *ph = pfn_VirtualAlloc2(GetCurrentProcess(), (void *)address, (SIZE_T)size,
+                                     MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+        if (ph == (void *)address) {
+            void *p = pfn_MapViewOfFile3(win_pool_handle, GetCurrentProcess(), (void *)address,
+                                         phys, (SIZE_T)size, MEM_REPLACE_PLACEHOLDER,
+                                         bb_win_prot(prot), NULL, 0);
+            if (p == (void *)address) return p;
+            VirtualFree(ph, 0, MEM_RELEASE);
+        }
+    }
+    void *p = VirtualAlloc((void *)address, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, bb_win_prot(prot));
+    return p ? p : MAP_FAILED;
+#else
     if (!chunk_fds || phys>=POOL_SIZE)
         return mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys);
     ensure_chunks(phys,size);
@@ -218,9 +280,14 @@ static void *map_phys(uintptr_t address, uint64_t size, int prot, uint64_t phys)
         done+=n;
     }
     return (void *)address;
+#endif
 }
 /* Returns released physical memory to zero: hole punching in the memfd, a clear in a chunk. */
 static void zero_phys(uint64_t phys, uint64_t size) {
+#ifdef _WIN32
+    if (backing_base && phys + size <= POOL_SIZE + FLEX_SPAN)
+        memset(backing_base + phys, 0, (size_t)size);
+#else
     for (uint64_t done=0;done<size;) {
         const uint64_t at=phys+done;
         if (!chunk_fds || at>=POOL_SIZE) {
@@ -241,6 +308,7 @@ static void zero_phys(uint64_t phys, uint64_t size) {
         else fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)at,(off_t)n);
         done+=n;
     }
+#endif
 }
 static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
@@ -276,7 +344,12 @@ static uint64_t flex_alloc(uint64_t size) {
 }
 static void flex_free(uint64_t phys, uint64_t size) {
     flex_set((phys-POOL_SIZE)/PAGE,size/PAGE,0);
+#ifdef _WIN32
+    if (backing_base && phys + size <= POOL_SIZE + FLEX_SPAN)
+        memset(backing_base + phys, 0, (size_t)size);
+#else
     fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
+#endif
 }
 static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
     size_t lo=0, hi=vma_count;
@@ -341,6 +414,9 @@ static uintptr_t find_free_in(uintptr_t from, uintptr_t limit, uint64_t size, ui
 #define SYSTEM_MIN UINT64_C(0x0200000000)
 #define LOW_MIN UINT64_C(0x0800000000)
 static uintptr_t find_free(uintptr_t hint, uint64_t size, uint64_t alignment) {
+#ifdef _WIN32
+    if (alignment < 0x10000u) alignment = 0x10000u;
+#endif
     if (hint<USER_MIN) {
         const uintptr_t at=find_free_in(hint<SYSTEM_MIN ? SYSTEM_MIN : hint,LOW_MIN,size,alignment);
         if (at) return at;
@@ -378,9 +454,15 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         address=find_free(address,size,alignment);
         if (!address) return NO_MEMORY;
     }
+#ifdef _WIN32
+    void *mapped = kind!=KIND_RESERVED
+        ? map_phys(address,size,host_prot(prot),phys)
+        : (VirtualAlloc((void *)address,(SIZE_T)size,MEM_RESERVE,PAGE_NOACCESS) ? (void *)address : MAP_FAILED);
+#else
     void *mapped = kind!=KIND_RESERVED
         ? map_phys(address,size,host_prot(prot),phys)
         : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+#endif
     if (mapped==MAP_FAILED) return NO_MEMORY;
     drop_range(address,address+size);
     trap_forget(address,address+size); /* a new mapping starts without traps */
@@ -515,7 +597,11 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
         }
     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
         uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+#ifdef _WIN32
+        if (win_unmap_range((void *)a,b-a)) return INVALID;
+#else
         if (munmap((void *)a,b-a)) return INVALID;
+#endif
     }
     drop_range(start,end);
     trap_forget(start,end);
@@ -623,7 +709,11 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     uintptr_t end=start+align_up(size,PAGE);
     start&=~(uintptr_t)(PAGE-1);
     if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
+#ifdef _WIN32
+    if (win_protect_range((void *)start,end-start,host_prot(prot))) return INVALID;
+#else
     if (mprotect((void *)start,end-start,host_prot(prot))) return INVALID;
+#endif
     trap_reapply(start,end); /* pages with write traps stay read-only */
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;
@@ -733,6 +823,18 @@ uintptr_t runtime_memory_resolve(const char *name) {
  * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
 static uintptr_t low_next=LOW_MIN;
 void *runtime_low_map(size_t size, int prot) {
+#ifdef _WIN32
+    size=align_up(size,0x10000u);
+    write_lock();
+    void *p=MAP_FAILED;
+    while (low_next+size<=USER_MIN) {
+        void *got=VirtualAlloc((void *)low_next,size,MEM_RESERVE|MEM_COMMIT,bb_win_prot(prot));
+        low_next+=size+0x10000u;
+        if (got) { p=got; break; }
+    }
+    write_unlock();
+    return p==MAP_FAILED ? NULL : p;
+#else
     size=align_up(size,PAGE);
     write_lock();
     void *p=MAP_FAILED;
@@ -743,6 +845,7 @@ void *runtime_low_map(size_t size, int prot) {
     }
     write_unlock();
     return p==MAP_FAILED ? NULL : p;
+#endif
 }
 /* ---- GPU library interface (gpu/shim/bbgpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
@@ -766,7 +869,11 @@ uint64_t runtime_disabled_optimizations;
 uint64_t runtime_experiment_bits;
 /* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
  * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
+#ifdef _WIN32
+__thread jmp_buf *runtime_fault_recover;
+#else
 __thread sigjmp_buf *runtime_fault_recover;
+#endif
 static void *toggle_watcher(void *path) {
     for (unsigned long long last=ULLONG_MAX;;) {
         FILE *f=fopen(path,"r");
@@ -831,8 +938,13 @@ static _Atomic(uint64_t) *write_watch;
 static GpuRange hook_cpu_write;
 void runtime_memory_set_cpu_write_hook(GpuRange hook) {
     if (!write_watch) {
+#ifdef _WIN32
+        void *bits=VirtualAlloc(NULL,WATCH_LIMIT>>15,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if (!bits) { fputs("bbport: write watch bitmap failed\n",stderr); return; }
+#else
         void *bits=mmap(NULL,WATCH_LIMIT>>15,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
         if (bits==MAP_FAILED) { perror("bbport: write watch bitmap"); return; }
+#endif
         write_watch=bits;
     }
     hook_cpu_write=hook;
@@ -880,7 +992,11 @@ static void trap_apply(uintptr_t a, uintptr_t b, int level) {
         if (vmas[i].kind==KIND_RESERVED) continue;
         const uintptr_t s=vmas[i].start>a ? vmas[i].start : a, e=vmas[i].end<b ? vmas[i].end : b;
         const int prot=host_prot(vmas[i].prot);
+#ifdef _WIN32
+        win_protect_range((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
+#else
         mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
+#endif
     }
 }
 /* No traps in [start, end) any more: a mapping replaced or gone (runtime lock held). */
@@ -909,11 +1025,19 @@ static void trap_reapply(uintptr_t start, uintptr_t end) {
 void runtime_memory_trap(uintptr_t address, uint64_t size, unsigned reason, int on) {
     if (!size || address>=TRAP_LIMIT) return;
     if (!trap_reasons) {
+#ifdef _WIN32
+        void *bytes=VirtualAlloc(NULL,TRAP_LIMIT>>12,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if (!bytes) { fputs("bbport: write trap table failed\n",stderr); return; }
+        uint8_t *expected=NULL;
+        if (!__atomic_compare_exchange_n(&trap_reasons,&expected,(uint8_t *)bytes,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+            VirtualFree(bytes,0,MEM_RELEASE);
+#else
         void *bytes=mmap(NULL,TRAP_LIMIT>>12,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
         if (bytes==MAP_FAILED) { perror("bbport: write trap table"); return; }
         uint8_t *expected=NULL;
         if (!__atomic_compare_exchange_n(&trap_reasons,&expected,(uint8_t *)bytes,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
             munmap(bytes,TRAP_LIMIT>>12);
+#endif
     }
     uintptr_t end=address+size>TRAP_LIMIT ? TRAP_LIMIT : address+size;
     read_lock();
@@ -1088,7 +1212,11 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
+#ifdef _WIN32
+        win_protect_range((void *)a,b-a,guest & want);
+#else
         mprotect((void *)a,b-a,guest & want);
+#endif
     }
     read_unlock();
 }
@@ -1100,16 +1228,27 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
  * beyond the table's (nested per thread) and no allocation: this runs in the fault handler.
  * From Awaken's BloodBorneButPc. */
 int runtime_memory_restore_access(void *context, uintptr_t address, int repeated) {
+#ifdef _WIN32
+    const EXCEPTION_POINTERS *ep=(const EXCEPTION_POINTERS *)context;
+    const ULONG_PTR op=ep->ExceptionRecord->ExceptionInformation[0];
+    if (op==8) return 0; /* DEP / instruction fetch */
+    const int is_write=(op==1);
+#else
     const greg_t error=((ucontext_t *)context)->uc_mcontext.gregs[REG_ERR];
     if (error & 0x10) return 0; /* instruction fetch: never a tracking fault */
     const int is_write=(error & 2)!=0;
+#endif
     const uintptr_t page=address&~(uintptr_t)4095;
     int restored=0;
     read_lock();
     const size_t i=vma_index(address);
     if (i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED) {
         const int guest=host_prot(vmas[i].prot);
+#ifdef _WIN32
+        if (guest & (is_write ? PROT_WRITE : PROT_READ)) restored=!win_protect_range((void *)page,4096,guest);
+#else
         if (guest & (is_write ? PROT_WRITE : PROT_READ)) restored=!mprotect((void *)page,4096,guest);
+#endif
     }
     read_unlock();
     if (restored) {
@@ -1143,9 +1282,3 @@ void runtime_memory_report(void) {
     printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
            flexible_maps, flexible_bytes, protects, queries, vma_count);
 }
-#else
-void *runtime_low_map(size_t size, int prot) { (void)size; (void)prot; return NULL; }
-uintptr_t runtime_memory_resolve(const char *name) { (void)name; return 0; }
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size) { (void)address; (void)size; return 0; }
-void runtime_memory_report(void) { puts("Runtime: Windows direct-memory backend not implemented"); }
-#endif

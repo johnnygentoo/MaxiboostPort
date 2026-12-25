@@ -1,8 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_game_menu.h"
 
+#include <cstddef>
+#ifdef _WIN32
+#include <malloc.h>
+static inline void* bb_aligned_alloc(std::size_t align, std::size_t size) {
+    return _aligned_malloc(size, align);
+}
+static inline void bb_aligned_free(void* p) {
+    _aligned_free(p);
+}
+#else
+static inline void* bb_aligned_alloc(std::size_t align, std::size_t size) {
+    return std::aligned_alloc(align, size);
+}
+static inline void bb_aligned_free(void* p) {
+    std::free(p);
+}
+#endif
+#include "bbport_platform.h"
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -378,7 +398,7 @@ void AddRows(void* page, const std::vector<Row>& rows) {
         }
         if (row.kind == Kind::Toggle) {
             using PairRowFn = void (*)(void*, void*, u8*, void*, const u8*);
-            u8* two = static_cast<u8*>(std::aligned_alloc(16, PairListSize));
+            u8* two = static_cast<u8*>(bb_aligned_alloc(16, PairListSize));
             std::memset(two, 0, PairListSize);
             for (std::size_t i = 0; i < 2; ++i) {
                 alignas(16) u8 value[ValueSize] = {};
@@ -389,11 +409,11 @@ void AddRows(void* page, const std::vector<Row>& rows) {
             }
             Game<PairRowFn>(PairRow)(page, pair, &bytes[row.field], two, &default_bytes[row.field]);
             DestroyValues(two, PairCountOffset);
-            std::free(two);
+            bb_aligned_free(two);
             DestroyTexts(pair);
             continue;
         }
-        u8* list = static_cast<u8*>(std::aligned_alloc(16, ListSize));
+        u8* list = static_cast<u8*>(bb_aligned_alloc(16, ListSize));
         std::memset(list, 0, ListSize);
         for (std::size_t i = 0; i < row.choices.size(); ++i) {
             if (row.field == Upscaler && !UpscalerAvailable(int(i))) {
@@ -407,7 +427,7 @@ void AddRows(void* page, const std::vector<Row>& rows) {
         }
         Game<AddRow>(ListRow)(page, pair, &values[row.field], list, &default_values[row.field]);
         DestroyValues(list, ListCountOffset);
-        std::free(list);
+        bb_aligned_free(list);
         DestroyTexts(pair);
     }
 }
@@ -569,11 +589,20 @@ u8* MapNear(unsigned char* image, u64 image_size, std::size_t size) {
     const u64 base = reinterpret_cast<u64>(image);
     for (u64 k = 1; k <= 64; ++k) {
         for (const u64 hint : {base - k * (24ull << 20), base + image_size + k * (24ull << 20)}) {
+#include <cstddef>
+#ifdef _WIN32
+            void* p = VirtualAlloc(reinterpret_cast<void*>(hint), size,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (p) {
+                return static_cast<u8*>(p);
+            }
+#else
             void* p = mmap(reinterpret_cast<void*>(hint), size, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
             if (p != MAP_FAILED) {
                 return static_cast<u8*>(p);
             }
+#endif
         }
     }
     return nullptr;
@@ -586,7 +615,14 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         return;
     }
     image_base = reinterpret_cast<u64>(image);
+#include <cstddef>
+#ifdef _WIN32
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const std::size_t page = si.dwPageSize ? std::size_t(si.dwPageSize) : 4096;
+#else
     const std::size_t page = std::size_t(sysconf(_SC_PAGESIZE));
+#endif
     u8* stubs = MapNear(image, size, page);
     if (!stubs) {
         std::printf("Game menu: no memory near the image, the port's pages are off\n");
@@ -615,7 +651,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
                reinterpret_cast<void*>(&LookupHook), reinterpret_cast<void**>(&lookup_original), cursor) &&
         Detour(image, AddPageItem, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&AddHook), reinterpret_cast<void**>(&add_original), cursor);
-    mprotect(stubs, page, PROT_READ | PROT_EXEC);
+    bb_protect_rx(stubs, page);
     std::printf("Game menu: %s (%zu pages in System)\n", ok ? "the port's pages are in" : "hooks failed, off",
                 pages.size());
 }

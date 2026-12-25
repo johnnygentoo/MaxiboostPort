@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -88,8 +90,12 @@ void runtime_guest_backtrace(FILE *out) {
     uintptr_t rbp=(uintptr_t)__builtin_frame_address(0);
     for (int depth=0; depth<40 && rbp; ++depth) {
         uintptr_t frame[2];
+#ifdef _WIN32
+        if (!bb_win_safe_read((const void *)rbp, frame, sizeof(frame)) || frame[0]<=rbp) break;
+#else
         struct iovec local={frame,sizeof(frame)}, remote={(void *)rbp,sizeof(frame)};
         if (process_vm_readv(getpid(),&local,1,&remote,1,0)!=(ssize_t)sizeof(frame) || frame[0]<=rbp) break;
+#endif
         const UnwindModule *m=unwind_module_at(frame[1]);
         if (m) fprintf(out,"  #%d %s+%#llx\n",depth,m->name,(unsigned long long)(frame[1]-m->start));
         else fprintf(out,"  #%d %#llx\n",depth,(unsigned long long)frame[1]);
@@ -161,9 +167,9 @@ typedef struct { int64_t time; uint32_t west_sec, dst_sec; } Timesec;
 typedef struct { int32_t minutes_west, dst_time; } Timezone;
 static void zone(int64_t utc, int32_t *offset, int32_t *dst) {
     time_t t=(time_t)utc; struct tm local;
-    localtime_r(&t,&local);
+    long gmtoff=bb_localtime_gmtoff(t,&local);
     *dst=local.tm_isdst>0 ? 3600 : 0;
-    *offset=(int32_t)local.tm_gmtoff-*dst;
+    *offset=(int32_t)gmtoff-*dst;
 }
 static ABI int32_t utc_to_local(int64_t utc, int64_t *local, Timesec *st, uint64_t *dst_seconds) {
     int32_t offset, dst;

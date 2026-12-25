@@ -17,12 +17,13 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
-#include <sys/uio.h>
-#include <dlfcn.h>
+#include "bbport_platform.h"
 #include <string>
 #include <fmt/format.h>
+#ifndef _WIN32
 #include <ucontext.h>
 #include <unistd.h>
+#endif
 #include "core/signals.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -103,16 +104,24 @@ struct ImageFaultSite {
 std::array<ImageFaultSite, 256> image_fault_sites;
 
 void NoteFaultSite(void* context, VAddr address) {
+#ifdef _WIN32
+    const auto* ctx = static_cast<const EXCEPTION_POINTERS*>(context)->ContextRecord;
+    const u64 rip = u64(ctx->Rip);
+    const u64 rbp = u64(ctx->Rbp);
+    const u64 rsp = u64(ctx->Rsp);
+#else
     const auto* g = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
-    current_fault_rip = 0;
     const u64 rip = u64(g[REG_RIP]);
+    const u64 rbp = u64(g[REG_RBP]);
+    const u64 rsp = u64(g[REG_RSP]);
+#endif
+    current_fault_rip = 0;
     const bool guest_code = rip >= GuestImage && rip < GuestImageEnd;
     u64 caller = 0;
     if (guest_code) {
         // The caller: [rbp + 8] when the guest code keeps frames (its memcpy-like leaves do not).
         u64 saved[2] = {};
-        iovec local{saved, sizeof(saved)}, remote{reinterpret_cast<void*>(g[REG_RBP]), sizeof(saved)};
-        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == ssize_t(sizeof(saved)) &&
+        if (bb_safe_read(reinterpret_cast<const void*>(rbp), saved, sizeof(saved)) &&
             saved[1] >= GuestImage && saved[1] < GuestImageEnd) {
             caller = saved[1];
         }
@@ -120,13 +129,12 @@ void NoteFaultSite(void* context, VAddr address) {
         // Host code (a libc import the port runs natively, the runtime): the first guest return
         // address on the stack is its guest caller.
         std::array<u64, 64> stack{};
-        iovec local{stack.data(), sizeof(stack)},
-            remote{reinterpret_cast<void*>(g[REG_RSP]), sizeof(stack)};
-        const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-        for (ssize_t i = 0; i < got / 8; ++i) {
-            if (stack[i] >= GuestImage && stack[i] < GuestImageEnd) {
-                caller = stack[i];
-                break;
+        if (bb_safe_read(reinterpret_cast<const void*>(rsp), stack.data(), sizeof(stack))) {
+            for (std::size_t i = 0; i < stack.size(); ++i) {
+                if (stack[i] >= GuestImage && stack[i] < GuestImageEnd) {
+                    caller = stack[i];
+                    break;
+                }
             }
         }
     }
@@ -320,7 +328,11 @@ struct PageManager::Impl {
         }
         if (BbLayer::WriteTraps::Reasons(addr) & BbLayer::WriteTraps::QueryReads) {
             return rasterizer->OnOcclusionPageAccess(
+#ifdef _WIN32
+                addr, u64(static_cast<const EXCEPTION_POINTERS*>(context)->ContextRecord->Rip),
+#else
                 addr, u64(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]),
+#endif
                 Common::IsWriteError(context), is_gpu_thread);
         }
         if (Common::IsWriteError(context)) {
@@ -335,7 +347,11 @@ struct PageManager::Impl {
             BbStats::Timer timer{BbStats::t_write_faults};
             const bool handled = rasterizer->OnWriteFault(
                 addr, is_gpu_thread,
+#ifdef _WIN32
+                u64(static_cast<const EXCEPTION_POINTERS*>(context)->ContextRecord->Rip));
+#else
                 u64(static_cast<const ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]));
+#endif
             current_fault_rip = 0;
             return handled;
         } else {
@@ -489,9 +505,15 @@ struct PageManager::Impl {
     template <bool track>
     void UpdateImageTraps(VAddr addr, u64 size) {
         std::call_once(image_watchers_once, [this] {
+#ifdef _WIN32
+            void* mem = VirtualAlloc(nullptr, NUM_ADDRESS_PAGES * sizeof(u16),
+                                     MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            ASSERT_MSG(mem != nullptr, "image watcher table");
+#else
             void* mem = mmap(nullptr, NUM_ADDRESS_PAGES * sizeof(u16), PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             ASSERT_MSG(mem != MAP_FAILED, "image watcher table");
+#endif
             image_watchers = static_cast<u16*>(mem);
         });
         size_t page = addr >> PM_PAGE_BITS;

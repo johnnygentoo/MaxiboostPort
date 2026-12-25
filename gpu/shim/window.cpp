@@ -1,5 +1,6 @@
 // bbport: SDL3 window for the Vulkan swapchain (X11 or Wayland).
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,25 @@
 namespace Frontend {
 
 namespace {
+
+static bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) {
+        return false;
+    }
+    const std::size_t nlen = std::strlen(needle);
+    for (const char* p = haystack; *p; ++p) {
+        std::size_t i = 0;
+        while (i < nlen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Issue #69: the monitor the window (and fullscreen) goes to. BB_DISPLAY: its number in SDL's
 // order (1, 2, ...; bb-gpu-capabilities --displays lists them) or a part of its name; without it
@@ -32,7 +52,7 @@ SDL_DisplayID ChooseDisplay() {
         } else {
             for (int i = 0; i < count && !chosen; ++i) {
                 const char* name = SDL_GetDisplayName(ids[i]);
-                if (name && strcasestr(name, wanted)) {
+                if (name && ContainsCaseInsensitive(name, wanted)) {
                     chosen = ids[i];
                 }
             }
@@ -108,6 +128,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
         window_info.type = WindowSystemType::Wayland;
         window_info.display_connection = SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
         window_info.render_surface = SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+    } else if (driver && !std::strcmp(driver, "windows")) {
+        window_info.type = WindowSystemType::Windows;
+        window_info.render_surface = SDL_GetPointerProperty(wp, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     } else {
         UNREACHABLE_MSG("Unsupported SDL video driver {}", driver ? driver : "(none)");
     }

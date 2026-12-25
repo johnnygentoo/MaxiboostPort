@@ -13,6 +13,10 @@
  * run, e.g. one menu choice with BB_IMPORT_TRACE=*). */
 #define _GNU_SOURCE
 #include "runtime.h"
+#ifdef _WIN32
+void runtime_trace_set_image(const unsigned char *image) { (void)image; }
+uintptr_t runtime_trace_wrap(const char *symbol, uintptr_t target) { (void)symbol; return target; }
+#else
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,3 +150,4 @@ uintptr_t runtime_trace_wrap(const char *symbol, uintptr_t target) {
     if (p-(code+index*THUNK_SIZE)>THUNK_SIZE) { fputs("STOP: trace thunk too large\n",stderr); exit(25); }
     return (uintptr_t)(code+index*THUNK_SIZE);
 }
+#endif

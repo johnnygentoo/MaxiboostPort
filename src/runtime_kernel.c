@@ -7,12 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <x86intrin.h>
+#ifdef _WIN32
+#include <bcrypt.h>
+#else
 #include <sys/syscall.h>
 #include <dlfcn.h>
 #include <dirent.h>
@@ -21,8 +25,7 @@
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <sys/resource.h>
-#include <sys/time.h>
-#include <x86intrin.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 
@@ -144,8 +147,8 @@ static ABI int32_t kernel_nanosleep(const GuestTimespec *rq,GuestTimespec *rem) 
 typedef struct { int32_t minuteswest, dsttime; } GuestTimezone;
 static ABI int32_t kernel_gettimezone(GuestTimezone *tz) {
     if (!tz) return ERR(22);
-    time_t now=time(NULL); struct tm local; localtime_r(&now,&local);
-    tz->minuteswest=(int32_t)(-local.tm_gmtoff/60); tz->dsttime=0;
+    time_t now=time(NULL);
+    tz->minuteswest=(int32_t)(-bb_localtime_gmtoff(now,NULL)/60); tz->dsttime=0;
     return 0;
 }
 static ABI int32_t posix_gettimeofday(GuestTimeval *tv,GuestTimezone *tz) {
@@ -206,12 +209,24 @@ static ABI int32_t guest_sigfillset(GuestSigset *set) { if (!set) return fail_po
 static ABI int32_t guest_sigemptyset(GuestSigset *set) { if (!set) return fail_posix(EINVAL); memset(set,0,sizeof(*set)); return 0; }
 typedef struct { GuestTimeval utime, stime; int64_t rest[14]; } GuestRusage;
 static ABI int32_t guest_getrusage(int who,GuestRusage *out) {
-    struct rusage r;
     if (!out || (who!=0 && who!=1)) return fail_posix(EINVAL);
-    getrusage(who==0 ? RUSAGE_SELF : RUSAGE_THREAD,&r);
     memset(out,0,sizeof(*out));
+#ifdef _WIN32
+    FILETIME cr, ex, kt, ut;
+    BOOL ok = (who==0) ? GetProcessTimes(GetCurrentProcess(),&cr,&ex,&kt,&ut)
+                       : GetThreadTimes(GetCurrentThread(),&cr,&ex,&kt,&ut);
+    if (ok) {
+        uint64_t u=((uint64_t)ut.dwHighDateTime<<32)|ut.dwLowDateTime;
+        uint64_t k=((uint64_t)kt.dwHighDateTime<<32)|kt.dwLowDateTime;
+        out->utime=(GuestTimeval){(int64_t)(u/10000000ull),(int64_t)((u%10000000ull)/10ull)};
+        out->stime=(GuestTimeval){(int64_t)(k/10000000ull),(int64_t)((k%10000000ull)/10ull)};
+    }
+#else
+    struct rusage r;
+    getrusage(who==0 ? RUSAGE_SELF : RUSAGE_THREAD,&r);
     out->utime=(GuestTimeval){r.ru_utime.tv_sec,r.ru_utime.tv_usec};
     out->stime=(GuestTimeval){r.ru_stime.tv_sec,r.ru_stime.tv_usec};
+#endif
     return 0;
 }
 static ABI int32_t guest_sysctl(const int32_t *name,uint32_t namelen,void *old,uint64_t *oldlen,const void *new_value,uint64_t newlen) {
@@ -219,7 +234,11 @@ static ABI int32_t guest_sysctl(const int32_t *name,uint32_t namelen,void *old,u
     if (!name || namelen<2 || new_value) return fail_posix(EINVAL);
     if (name[0]==1 && name[1]==37) { /* kern.arandom */
         if (!old || !oldlen) return fail_posix(EINVAL);
+#ifdef _WIN32
+        if (BCryptGenRandom(NULL,(PUCHAR)old,(ULONG)*oldlen,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0) return fail_posix(EIO);
+#else
         if (getrandom(old,(size_t)*oldlen,0)<0) return fail_posix(errno);
+#endif
         return 0;
     }
     if (name[0]==6 && (name[1]==7 || name[1]==3)) { /* hw.pagesize / hw.ncpu */
@@ -329,11 +348,6 @@ static const RuntimeExport exports[]={
     {"pthread_setspecific",posix_key_set}, {"pthread_getspecific",key_get},
 };
 uintptr_t runtime_kernel_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
-#else
-uintptr_t runtime_kernel_resolve(const char *name) { (void)name; return 0; }
-int32_t runtime_guest_errno(int e) { return e ? 5 : 0; }
-void runtime_thread_keys_cleanup(void) {}
-#endif
 
 static void sample_start(void);
 static void sample_report(void);
@@ -350,9 +364,15 @@ static void guest_call_sites(uint64_t out[3]) {
     const uintptr_t text_lo=0x800000000ull, text_hi=0x800000000ull+0x50d96dcull;
     static _Thread_local uintptr_t stack_hi;
     if (!stack_hi) {
+#ifdef _WIN32
+        ULONG_PTR lo=0, hi=0;
+        GetCurrentThreadStackLimits(&lo,&hi);
+        stack_hi=(uintptr_t)hi;
+#else
         pthread_attr_t attr; void *base=NULL; size_t size=0;
         if (!pthread_getattr_np(pthread_self(),&attr)) { pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr); }
         stack_hi=(uintptr_t)base+size;
+#endif
     }
     const uintptr_t *sp=(const uintptr_t *)__builtin_frame_address(0);
     int found=0;
@@ -363,7 +383,11 @@ void runtime_wait_note(int kind, uint64_t ns) {
     static int enabled=-1;
     if (enabled<0) enabled=getenv("BB_FRAME_STATS")!=NULL;
     if (!enabled) return;
+#ifdef _WIN32
+    if (!wait_tid) wait_tid=(int)bb_win_gettid();
+#else
     if (!wait_tid) wait_tid=(int)syscall(SYS_gettid);
+#endif
     uint64_t sites[3];
     guest_call_sites(sites);
     const uint64_t key=((sites[0]<<20)^(sites[1]*0x9E3779B1ull)^(sites[2]<<7)^((uint64_t)wait_tid<<4)^(uint64_t)kind)|1;
@@ -405,6 +429,10 @@ void runtime_wait_report(double frames) {
     printf("\n");
 }
 
+#ifdef _WIN32
+static void sample_start(void) {}
+static void sample_report(void) {}
+#else
 /* bbport BB_SAMPLE_THREAD=<name> (with frame stats): where that thread runs, sampled with SIGPROF
  * every 0.5 ms; reported with the wait profile. A thread that never blocks but waits for the GPU
  * shows up spinning in its polling loop. */
@@ -520,5 +548,6 @@ static void sample_report(void) {
     }
     printf("\n");
 }
+#endif
 /* The first three return addresses into the game's code on the calling thread's stack. */
 void runtime_guest_call_sites(uint64_t out[3]) { guest_call_sites(out); }

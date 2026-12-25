@@ -96,8 +96,18 @@ static void audio_levels(void) {
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec; }
 static void sleep_until(uint64_t deadline) {
+#ifdef _WIN32
+    for (;;) {
+        uint64_t now = now_ns();
+        if (now >= deadline) break;
+        uint64_t rem_ns = deadline - now;
+        if (rem_ns > 2000000u) Sleep((DWORD)((rem_ns - 1000000u) / 1000000u));
+        else SwitchToThread();
+    }
+#else
     struct timespec t={(time_t)(deadline/1000000000u),(long)(deadline%1000000000u)};
     while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)) {}
+#endif
 }
 static int sdl_audio(void) {
     if (sdl_ready<0) {

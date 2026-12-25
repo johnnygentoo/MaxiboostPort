@@ -10,9 +10,14 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include "bbport_platform.h"
+#include <dbghelp.h>
+#else
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <pthread.h>
+#endif
 
 namespace BbWaitTrace {
 namespace {
@@ -36,6 +41,11 @@ std::mutex mutex;
 std::map<Key, Total> totals;
 
 std::string Describe(void* address) {
+#ifdef _WIN32
+    char text[32];
+    std::snprintf(text, sizeof(text), "%p", address);
+    return text;
+#else
     Dl_info info{};
     if (!dladdr(address, &info)) {
         char text[32];
@@ -55,6 +65,7 @@ std::string Describe(void* address) {
                                       static_cast<char*>(info.dli_fbase)));
     }
     return text;
+#endif
 }
 } // namespace
 
@@ -70,7 +81,11 @@ Scope::Scope() {
     if (!Enabled()) {
         return;
     }
+#ifdef _WIN32
+    depth = static_cast<int>(CaptureStackBackTrace(0, static_cast<ULONG>(std::size(frames)), frames, nullptr));
+#else
     depth = backtrace(frames, int(std::size(frames)));
+#endif
     start = std::chrono::steady_clock::now();
 }
 
@@ -85,7 +100,11 @@ Scope::~Scope() {
     for (int i = 0; i < Kept && Skip + i < depth; ++i) {
         key.frames[i] = frames[Skip + i];
     }
+#ifdef _WIN32
+    std::snprintf(key.thread.data(), key.thread.size(), "tid%u", bb_gettid());
+#else
     pthread_getname_np(pthread_self(), key.thread.data(), key.thread.size());
+#endif
     std::scoped_lock lk{mutex};
     auto& total = totals[key];
     total.ns += ns;

@@ -5,7 +5,9 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include "gpu/bbnet/bbnet.h"
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,12 +15,17 @@
 #include <unistd.h>
 
 static char game_folder[PATH_MAX], game_serial[16], game_title[128], game_version[16];
+static uint32_t game_sdk_version;
 
 void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version) {
     snprintf(game_folder,sizeof(game_folder),"%s",app0 ? app0 : "");
     snprintf(game_serial,sizeof(game_serial),"%s",serial ? serial : "");
     snprintf(game_title,sizeof(game_title),"%s",title ? title : "");
     snprintf(game_version,sizeof(game_version),"%s",version ? version : "");
+}
+
+void runtime_net_set_sdk_version(uint32_t sdk_version) {
+    game_sdk_version = sdk_version;
 }
 
 int runtime_net_enabled(void) {
@@ -51,6 +58,17 @@ static BbNetResolveFn module_resolve(void) {
     if (forced && forced[0]) {
         snprintf(path,sizeof(path),"%s",forced);
     } else {
+#ifdef _WIN32
+        char exe[PATH_MAX-32];
+        DWORD n=GetModuleFileNameA(NULL,exe,(DWORD)(sizeof(exe)-1));
+        if (n==0 || n>=sizeof(exe)-1) return NULL;
+        exe[n]=0;
+        char *slash=strrchr(exe,'\\');
+        char *fslash=strrchr(exe,'/');
+        if (fslash && (!slash || fslash>slash)) slash=fslash;
+        if (slash) *slash=0;
+        snprintf(path,sizeof(path),"%s\\libbbnet.dll",exe);
+#else
         char exe[PATH_MAX-32];
         const ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
         if (n<=0) return NULL;
@@ -58,7 +76,19 @@ static BbNetResolveFn module_resolve(void) {
         char *slash=strrchr(exe,'/');
         if (slash) *slash=0;
         snprintf(path,sizeof(path),"%s/gpu/libbbnet.so",exe);
+#endif
     }
+#ifdef _WIN32
+    HMODULE module=LoadLibraryA(path);
+    if (!module) {
+        const unsigned long err=(unsigned long)GetLastError();
+        printf("Online: the online module is not available (%s, err %lu%s): offline play\n",
+               path, err, err==126 ? "; check PATH for MSYS2 CLANG64 DLLs" : "");
+        return NULL;
+    }
+    const BbNetInitFn init=(BbNetInitFn)(uintptr_t)GetProcAddress(module,"bbnet_init");
+    const BbNetResolveFn found=(BbNetResolveFn)(uintptr_t)GetProcAddress(module,"bbnet_resolve");
+#else
     /* RTLD_LOCAL: its C++ (network and NP libraries) stays out of the process's symbol scope. */
     void *module=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if (!module) {
@@ -67,10 +97,12 @@ static BbNetResolveFn module_resolve(void) {
     }
     const BbNetInitFn init=(BbNetInitFn)dlsym(module,"bbnet_init");
     const BbNetResolveFn found=(BbNetResolveFn)dlsym(module,"bbnet_resolve");
+#endif
     const BbNetHost host={
         .abi=BBNET_ABI_VERSION, .app0=game_folder, .serial=game_serial, .title=game_title,
         .app_ver=game_version, .thread_spawn=runtime_thread_spawn,
-        .thread_join=runtime_thread_join_spawned,
+        .thread_join=runtime_thread_join_spawned, .sdk_version=game_sdk_version,
+        .process_time_us=runtime_process_time_us, .errno_loc=runtime_errno,
     };
     if (!init || !found || init(&host)!=0) {
         printf("Online: %s did not start: offline play\n",path);

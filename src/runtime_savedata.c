@@ -11,7 +11,6 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
-#ifndef _WIN32
 #include <dirent.h>
 #include <errno.h>
 #include <ftw.h>
@@ -107,8 +106,8 @@ void runtime_savedata_configure(const char *title) {
 static int make_dirs(const char *path) {
     char buffer[700];
     snprintf(buffer,sizeof(buffer),"%s",path);
-    for (char *p=buffer+1;*p;++p) if (*p=='/') { *p=0; mkdir(buffer,0755); *p='/'; }
-    return mkdir(buffer,0755) && errno!=EEXIST ? -1 : 0;
+    for (char *p=buffer+1;*p;++p) if (*p=='/') { *p=0; bb_mkdir(buffer,0755); *p='/'; }
+    return bb_mkdir(buffer,0755) && errno!=EEXIST ? -1 : 0;
 }
 static void root(int32_t user, const char *title, char *out, size_t size) {
     snprintf(out,size,"%s/savedata/%d/%s",runtime_file_user_dir(),user,title && *title ? title : title_id);
@@ -124,7 +123,11 @@ static int write_atomic(const char *path, const void *data, size_t size) {
     char temp[760]; snprintf(temp,sizeof(temp),"%s.bbtmp",path);
     FILE *f=fopen(temp,"wb");
     if (!f) return -1;
+#ifdef _WIN32
+    int ok=fwrite(data,1,size,f)==size && !fflush(f) && !bb_fsync(fileno(f));
+#else
     int ok=fwrite(data,1,size,f)==size && !fflush(f) && !fsync(fileno(f));
+#endif
     ok=!fclose(f) && ok;
     if (!ok || rename(temp,path)) { unlink(temp); return -1; }
     return 0;
@@ -422,8 +425,3 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
-#else
-void runtime_savedata_configure(const char *title) { (void)title; }
-uintptr_t runtime_savedata_resolve(const char *name) { (void)name; return 0; }
-void runtime_savedata_report(void) {}
-#endif

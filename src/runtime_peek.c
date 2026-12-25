@@ -15,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/uio.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -23,8 +25,12 @@
  * pool's second view, as the protection leaves it. */
 void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size);
 static int peek(uint64_t address, void *out, size_t size) {
+#ifdef _WIN32
+    if (bb_win_safe_read((const void *)(uintptr_t)address, out, size)) return 1;
+#else
     struct iovec local={out,size}, remote={(void *)(uintptr_t)address,size};
     if (process_vm_readv(getpid(),&local,1,&remote,1,0)==(ssize_t)size) return 1;
+#endif
     if (!runtime_memory_is_mapped(address,size)) return 0;
     runtime_memory_read_backing(address,out,size);
     printf("Peek: %#" PRIx64 " is protected; read through the backing view\n",address);
